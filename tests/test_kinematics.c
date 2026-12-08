@@ -8,6 +8,7 @@
 #include "trace.h"
 
 #define FOUR_BAR "fixtures/four-bar.json"
+#define CRANK_ROCKER_FIXTURE "fixtures/crank-rocker.json"
 
 /* A crank-rocker: the crank A-B is the shortest link and can turn fully. */
 #define CRANK_ROCKER \
@@ -244,6 +245,42 @@ static void test_crank_rocker_turns_fully(void)
 
     g_free(lengths);
     kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
+/* The crank-rocker fixture has the four-bar fixture's frame and crank, with
+   a coupler and a rocker that let the crank go all the way round where the
+   four-bar's stop it. */
+static void test_crank_rocker_fixture_turns_fully(void)
+{
+    enum { AB, BC, CD, DA };
+    Linkage *linkage = load(CRANK_ROCKER_FIXTURE), *four_bar = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage), *stopped = drive(four_bar);
+    double *lengths = link_lengths(linkage);
+    Bounds reach = kinematics_reach(kinematics);
+
+    g_assert_cmpfloat_with_epsilon(lengths[AB], kinematics_length(stopped, AB), 1e-12);
+    g_assert_cmpfloat_with_epsilon(lengths[DA], kinematics_length(stopped, DA), 1e-12);
+    g_assert_cmpfloat_with_epsilon(lengths[BC], 53, 1e-12);
+    g_assert_cmpfloat_with_epsilon(lengths[CD], 68, 1e-12);
+
+    /* Two turns one way and two turns back. */
+    for (int i = 0; i < 1440; i++) {
+        double step = (i < 720 ? 1 : -1) * G_PI / 180;
+        g_assert_cmpfloat_with_epsilon(kinematics_turn_crank(kinematics, step), step, 1e-12);
+        assert_pose_is_valid(linkage, lengths, reach);
+    }
+    g_assert_cmpfloat_with_epsilon(joint(linkage, B)->x, 20, 1e-9);
+    g_assert_cmpfloat_with_epsilon(joint(linkage, B)->y, 15, 1e-9);
+    g_assert_cmpfloat_with_epsilon(joint(linkage, C)->x, 48, 1e-9);
+    g_assert_cmpfloat_with_epsilon(joint(linkage, C)->y, 60, 1e-9);
+
+    g_assert_cmpfloat(kinematics_turn_crank(stopped, 2 * G_PI), <, 2 * G_PI - 0.1);
+
+    g_free(lengths);
+    kinematics_free(stopped);
+    kinematics_free(kinematics);
+    linkage_free(four_bar);
     linkage_free(linkage);
 }
 
@@ -1817,6 +1854,8 @@ int main(int argc, char **argv)
     g_test_add_func("/kinematics/stops-at-limits", test_stops_at_limits);
     g_test_add_func("/kinematics/returns-to-start", test_returns_to_start);
     g_test_add_func("/kinematics/crank-rocker-turns-fully", test_crank_rocker_turns_fully);
+    g_test_add_func("/kinematics/crank-rocker-fixture-turns-fully",
+                    test_crank_rocker_fixture_turns_fully);
     g_test_add_func("/kinematics/braced-linkage-does-not-move", test_braced_linkage_does_not_move);
     g_test_add_func("/kinematics/rejects-undrivable-linkages", test_rejects_undrivable_linkages);
     g_test_add_func("/lengths/resize-links", test_lengths_resize_links);

@@ -1,10 +1,12 @@
 # Linkage design simulator
 
-fixtures/four-bar.json gives pivot positions for a movable four-bar linkage.
+fixtures/four-bar.json gives pivot positions for a movable four-bar linkage. Its crank cannot go all the way round: the other links stop it at about 92° either side of +x.
+
+fixtures/crank-rocker.json is the same frame and crank (A–D 80 mm, A–B 25 mm) with a longer coupler and rocker (B–C 53 mm, C–D 68 mm), which let the crank keep turning all the way round while C rocks to and fro.
 
 ## Viewer
 
-`make run` builds `build/linkage-view` (C, GTK 3 and Cairo) and opens the fixture: joints are drawn at their file coordinates at one uniform scale with y up, fixed joints get a ground symbol, and the link between two fixed joints is dashed. Each joint is labelled with its name. A small panel in the bottom right corner gives the crank angle as it is now, in degrees, counter-clockwise from +x and between -180° and 180°. While the traced point is being dragged, the panel grows a row at the top, marked with a dot in the point's colour, that gives the point's coordinates. The panel sits in the margin kept around the linkage, clear of every pose it can reach. Pass another file as `./build/linkage-view path.json`.
+`make run` builds `build/linkage-view` (C, GTK 3 and Cairo) and opens the four-bar fixture: joints are drawn at their file coordinates at one uniform scale with y up, fixed joints get a ground symbol, and the link between two fixed joints is dashed. Each joint is labelled with its name. A small panel in the bottom right corner gives the crank angle as it is now, in degrees, counter-clockwise from +x and between -180° and 180°. While the traced point is being dragged, the panel grows a row at the top, marked with a dot in the point's colour, that gives the point's coordinates. The panel sits in the margin kept around the linkage, clear of every pose it can reach. Pass another file as `./build/linkage-view path.json`.
 
 Drag the `driver` link (the crank, drawn orange) to turn it about its fixed joint: take hold of it anywhere along its length. The other joints follow so that every link keeps its length, and the crank stops where the links can reach no further. A press right on the crank's fixed joint takes hold as well, and the crank starts to follow once the pointer has moved off the joint. The view is sized to hold every reachable pose, so it does not rescale while dragging. A linkage can be moved when each other moving joint is linked to two joints that are fixed or already placed.
 
@@ -31,14 +33,25 @@ The lengths are kept by saving the linkage from the File menu.
 
 The "Run crank" toggle turns the crank by itself at 45° a second. It switches itself off when the crank reaches a limit, and the next run goes back the other way; a crank with no limits runs until the toggle is switched off. Switching it off partway, or taking hold of the crank, stops the run, and the next one carries on the same way. The traced point can be moved during a run: while it is held it stays at the spot on the coupler nearest the pointer, sliding along as the coupler moves under it.
 
+### Fixtures
+
+The Fixtures menu lists the two fixtures, Four-bar (Ctrl+1) and Crank-rocker (Ctrl+2), and marks the one on show. Neither is marked while the linkage on show is a file's.
+
+- Picking a fixture loads it from its file, in place of the linkage on show: the joints where the file has them, the traced point at its starting place and no curves. Nothing of the linkage it replaces is kept, so the crank's angle, the lengths typed and the curves drawn are gone unless they were saved.
+- Picking the fixture already on show loads it again, which puts it back as its file has it.
+- A run in progress stops.
+- Each fixture is drawn at the scale that fits its own reach, so the two are not at quite the same scale or place in the window.
+- The fixtures are looked for where `make run` starts the viewer, in `fixtures/`.
+
 ### Saving and opening
 
 The File menu has Open (Ctrl+O), Save (Ctrl+S), Save As (Shift+Ctrl+S) and Quit (Ctrl+Q).
 
 Save writes the linkage as it is drawn: the joints where they are now, so the lengths typed and the crank's angle go with them, and the traced point with where it sits on the coupler, its colour and its curve, and the dropped curves. Open shows a file in place of the linkage on show, and one that was saved comes back as it was, curves included. A file with no traced point in it, such as the fixture, opens with the point at its starting place.
 
-- Save writes to the file that was opened or last saved to. The fixture that `make run` shows when no file is given is not written over: the first Save asks for a name, as Save As does.
-- Nothing asks before a linkage that has not been saved is replaced by Open, or before Quit.
+- Save writes to the file that was opened or last saved to. A fixture, whether it is the one that `make run` shows when no file is given or one picked from the Fixtures menu, is not written over: the first Save asks for a name, as Save As does. Once saved, the linkage on show is that file's.
+- Nothing asks before a linkage that has not been saved is replaced by Open or by a fixture, or before Quit.
+- A fixture's file passed on the command line or brought in by Open is a file like any other, and Save writes over it.
 - A file that cannot be read, or whose traced point is not in a colour from the menu, is refused with a message, and the linkage on show stays.
 - A file with more than one traced point in it opens with the first of them. The others are left out, and Save writes the file without them.
 

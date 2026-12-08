@@ -8,7 +8,17 @@
 #include "motor.h"
 #include "trace.h"
 
-#define DEFAULT_FIXTURE "fixtures/four-bar.json"
+/* The linkages that come with the viewer, as the Fixtures menu lists them.
+   The first is shown when no file is given. */
+static const struct {
+    const char *label;
+    const char *path;
+} FIXTURES[] = {
+    {"_Four-bar", "fixtures/four-bar.json"},
+    {"_Crank-rocker", "fixtures/crank-rocker.json"},
+};
+#define FIXTURE_COUNT G_N_ELEMENTS(FIXTURES)
+#define NO_FIXTURE FIXTURE_COUNT /* where an index into FIXTURES would be */
 
 /* px kept free around the linkage, for the joints' labels and for the panel
    in the corner, whose two rows are well short of it. */
@@ -104,9 +114,15 @@ typedef struct {
     GtkWidget *content; /* the box that holds the menu bar, the toolbar and the drawing */
     GtkWidget *toolbar; /* NULL when the linkage cannot be driven */
     /* The file that Save writes to. NULL until the linkage has been saved
-       when it is the fixture shown for want of a file to open, which is
-       somewhere to start from and not the user's to write over. */
+       when it is a fixture, shown for want of a file to open or picked from
+       the Fixtures menu, which is somewhere to start from and not the
+       user's to write over. */
     char *path;
+    /* The fixture on show, as an index into FIXTURES, for the Fixtures menu
+       to mark. NO_FIXTURE when the linkage is a file's: one that was
+       opened, or a fixture since it was saved. */
+    guint fixture;
+    GtkWidget *fixture_items[FIXTURE_COUNT]; /* the items of the Fixtures menu */
 
     Linkage *linkage;
     Kinematics *kinematics; /* NULL when the linkage cannot be driven */
@@ -1476,6 +1492,23 @@ static gboolean open_linkage(App *app, const char *path, GError **error)
     return TRUE;
 }
 
+static void on_fixture_picked(GtkMenuItem *item, gpointer user_data);
+
+/* Takes in that the linkage on show is now fixture `shown`, or a file's
+   when that is NO_FIXTURE, and marks that one in the Fixtures menu and no
+   other. */
+static void set_fixture(App *app, guint shown)
+{
+    app->fixture = shown;
+    for (guint i = 0; i < FIXTURE_COUNT; i++) {
+        GtkWidget *item = app->fixture_items[i];
+        /* Setting an item activates it, which is not a pick. */
+        g_signal_handlers_block_by_func(item, on_fixture_picked, app);
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item), i == shown);
+        g_signal_handlers_unblock_by_func(item, on_fixture_picked, app);
+    }
+}
+
 /* Tells the user what went wrong, and takes the error. */
 static void show_error(App *app, const char *summary, GError *error)
 {
@@ -1542,9 +1575,30 @@ static void on_open(GtkMenuItem *item, gpointer user_data)
         return;
     if (open_linkage(app, path, &error)) {
         set_path(app, path);
+        set_fixture(app, NO_FIXTURE);
     } else {
         show_error(app, "The file could not be opened", error);
         g_free(path);
+    }
+}
+
+/* Shows the fixture picked from the Fixtures menu as its file has it, in
+   place of the linkage on show, which may be that fixture itself. */
+static void on_fixture_picked(GtkMenuItem *item, gpointer user_data)
+{
+    App *app = user_data;
+    GError *error = NULL;
+    guint picked = 0;
+    while (app->fixture_items[picked] != GTK_WIDGET(item))
+        picked++;
+
+    if (open_linkage(app, FIXTURES[picked].path, &error)) {
+        /* Not the user's to write over: Save asks for a name. */
+        set_path(app, NULL);
+        set_fixture(app, picked);
+    } else {
+        set_fixture(app, app->fixture); /* the item marked or unmarked itself */
+        show_error(app, "The fixture could not be opened", error);
     }
 }
 
@@ -1577,6 +1631,7 @@ static void on_save_as(GtkMenuItem *item, gpointer user_data)
     if (save_linkage(app, path, &error)) {
         show_title(app, path);
         set_path(app, path);
+        set_fixture(app, NO_FIXTURE); /* the file's from here on */
     } else {
         show_error(app, "The linkage could not be saved", error);
         g_free(path);
@@ -1631,9 +1686,25 @@ static GtkWidget *make_menu_bar(App *app)
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
     }
 
+    /* The fixtures, picked with Ctrl and their place in the menu too. */
+    GtkWidget *fixtures_menu = gtk_menu_new();
+    for (guint i = 0; i < FIXTURE_COUNT; i++) {
+        GtkWidget *item = app->fixture_items[i] =
+            gtk_check_menu_item_new_with_mnemonic(FIXTURES[i].label);
+        gtk_check_menu_item_set_draw_as_radio(GTK_CHECK_MENU_ITEM(item), TRUE);
+        g_signal_connect(item, "activate", G_CALLBACK(on_fixture_picked), app);
+        if (i < 9)
+            gtk_widget_add_accelerator(item, "activate", keys, GDK_KEY_1 + i, GDK_CONTROL_MASK,
+                                       GTK_ACCEL_VISIBLE);
+        gtk_menu_shell_append(GTK_MENU_SHELL(fixtures_menu), item);
+    }
+
     GtkWidget *bar = gtk_menu_bar_new(), *file = gtk_menu_item_new_with_mnemonic("_File");
+    GtkWidget *fixtures = gtk_menu_item_new_with_mnemonic("Fi_xtures");
     gtk_menu_item_set_submenu(GTK_MENU_ITEM(file), menu);
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(fixtures), fixtures_menu);
     gtk_menu_shell_append(GTK_MENU_SHELL(bar), file);
+    gtk_menu_shell_append(GTK_MENU_SHELL(bar), fixtures);
     return bar;
 }
 
@@ -1665,13 +1736,14 @@ int main(int argc, char **argv)
     g_signal_connect(app.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
 
     GError *error = NULL;
-    if (!open_linkage(&app, argc == 2 ? argv[1] : DEFAULT_FIXTURE, &error)) {
+    if (!open_linkage(&app, argc == 2 ? argv[1] : FIXTURES[0].path, &error)) {
         g_printerr("%s\n", error->message);
         g_error_free(error);
         return 1;
     }
     if (argc == 2)
         app.path = g_canonicalize_filename(argv[1], NULL);
+    set_fixture(&app, argc == 2 ? NO_FIXTURE : 0);
 
     gtk_widget_show_all(app.window);
     gtk_main();
