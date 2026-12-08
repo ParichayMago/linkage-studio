@@ -1,5 +1,6 @@
 #include <gtk/gtk.h>
 #include <math.h>
+#include <string.h>
 
 #include "kinematics.h"
 #include "linkage.h"
@@ -11,6 +12,8 @@
 /* px kept free around the linkage, for the joints' labels and for the panel
    in the corner, whose two rows are well short of it. */
 #define MARGIN 100.0
+#define CAPTION_INSET 12.0 /* px between the caption and the widget's sides */
+#define CAPTION_ROW 18.0   /* px from one line of the caption to the next */
 #define PANEL_INSET 8.0 /* px between the panel and the widget's edges */
 #define PANEL_PADDING 7.0
 #define PANEL_ROW 17.0 /* px from one row of the panel to the next */
@@ -57,13 +60,27 @@ typedef struct {
     double ascent;       /* from the top of a row to its baseline */
 } Panel;
 
+/* A text field for the length of one link. */
+typedef struct {
+    guint link;
+    GtkWidget *entry;
+    /* The text is what the user typed. Until then it is the link's length
+       rounded for show, and stands for the length as it is. */
+    gboolean typed;
+} LengthField;
+
 typedef struct {
     Linkage *linkage;
     Kinematics *kinematics; /* NULL when the linkage cannot be driven */
     Trace *trace;           /* NULL when there is no coupler to trace */
     Link coupler;           /* the link the traced point rides on; valid with trace */
     char *caption;
-    Bounds bounds; /* what the view keeps in sight */
+    GArray *fields; /* LengthField: one for each link that has two ends */
+    GtkWidget *fields_row;      /* the box the fields are in */
+    GtkWidget *fields_scroller; /* the scrolled window around that */
+    guint scrollbar_idle;       /* a pending update_fields_scrollbar, else 0 */
+    char *problem;  /* what is wrong with the lengths typed, or NULL */
+    Bounds bounds;  /* what the view keeps in sight */
     Panel panel; /* valid when the linkage can be driven; there is none otherwise */
     Drag drag;
     /* What is dragged minus where the pointer asked it to be when the drag
@@ -351,9 +368,46 @@ static void draw_labels(cairo_t *cr, const App *app, const View *view)
         cairo_show_text(cr, joint->name);
     }
 
+}
+
+/* Writes text from the baseline `y` down, on as many lines as it takes to
+   stay inside `width`, and returns the baseline for what comes next. */
+static double show_wrapped(cairo_t *cr, const char *text, double x, double y, double width)
+{
+    char **words = g_strsplit(text, " ", -1);
+    GString *line = g_string_new(NULL);
+
+    for (char **word = words; *word; word++) {
+        gsize length = line->len;
+        g_string_append_printf(line, "%s%s", length ? " " : "", *word);
+        if (length && text_width(cr, line->str) > width) {
+            g_string_truncate(line, length);
+            cairo_move_to(cr, x, y);
+            cairo_show_text(cr, line->str);
+            y += CAPTION_ROW;
+            g_string_assign(line, *word);
+        }
+    }
+    cairo_move_to(cr, x, y);
+    cairo_show_text(cr, line->str);
+    g_string_free(line, TRUE);
+    g_strfreev(words);
+    return y + CAPTION_ROW;
+}
+
+/* What to do with the linkage and, under it, what is wrong with the lengths
+   typed, across the top of a widget of the given width. */
+static void draw_caption(cairo_t *cr, const App *app, double width)
+{
+    double room = fmax(width - 2 * CAPTION_INSET, 1);
+
+    set_text_font(cr);
     cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
-    cairo_move_to(cr, 12, 22);
-    cairo_show_text(cr, app->caption);
+    double y = show_wrapped(cr, app->caption, CAPTION_INSET, 22, room);
+    if (app->problem) {
+        cairo_set_source_rgb(cr, 0.75, 0.1, 0.1);
+        show_wrapped(cr, app->problem, CAPTION_INSET, y, room);
+    }
 }
 
 /* Room for any number written like `text`, which is overwritten: its width
@@ -482,6 +536,7 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
     draw_joints(cr, app, &view);
     draw_trace_point(cr, app, &view);
     draw_labels(cr, app, &view);
+    draw_caption(cr, app, gtk_widget_get_allocated_width(widget));
     draw_panel(cr, app, gtk_widget_get_allocated_width(widget),
                gtk_widget_get_allocated_height(widget));
     return TRUE;
@@ -594,6 +649,8 @@ static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpoint
     App *app = user_data;
     double asked;
 
+    /* A press on the drawing is done with typing lengths. */
+    gtk_widget_grab_focus(widget);
     if (event->type != GDK_BUTTON_PRESS || event->button != GDK_BUTTON_PRIMARY ||
         app->drag != DRAG_NONE)
         return FALSE;
@@ -695,6 +752,326 @@ static void on_run_toggled(GtkToggleButton *button, gpointer user_data)
     }
 }
 
+/* A link's name: those of the joints it joins. */
+static char *link_name(const App *app, guint index)
+{
+    const Link *link = &g_array_index(app->linkage->links, Link, index);
+    return g_strdup_printf("%s–%s", joint_at(app, link->a)->name, joint_at(app, link->b)->name);
+}
+
+/* A length as a field first shows it: to two decimal places, or to three
+   figures when it is below 1, without zeros on the end. */
+static char *format_length(double length)
+{
+    int decimals = 2;
+    if (length > 0 && length < 1)
+        decimals = MIN(2 + (int)ceil(-log10(length)), 12);
+    char *text = g_strdup_printf("%.*f", decimals, length);
+    size_t end = strlen(text);
+    while (end > 1 && text[end - 1] == '0')
+        end--;
+    if (end > 1 && !g_ascii_isdigit(text[end - 1]))
+        end--; /* the decimal point, with nothing left after it */
+    text[end] = 0;
+    return text;
+}
+
+static gboolean is_blank(const char *text)
+{
+    while (g_ascii_isspace(*text))
+        text++;
+    return !*text;
+}
+
+/* Whether a field's text is not a length yet but may be the start of one:
+   nothing, or a number so far without a digit above zero, like "0.". */
+static gboolean is_unfinished(const char *text)
+{
+    gboolean point = FALSE;
+    while (g_ascii_isspace(*text))
+        text++;
+    if (*text == '+')
+        text++;
+    for (; *text == '0' || ((*text == '.' || *text == ',') && !point); text++)
+        point = point || *text != '0';
+    return is_blank(text);
+}
+
+/* Reads a length: a number above zero and nothing else. */
+static gboolean parse_length(const char *text, double *length)
+{
+    char *end;
+    double value = g_strtod(text, &end);
+    if (end == text || !is_blank(end) || !isfinite(value) || value <= 0)
+        return FALSE;
+    *length = value;
+    return TRUE;
+}
+
+/* Adds an item to a list written "a, b and c", which has `count` items. */
+static void append_listed(GString *list, guint index, guint count, const char *item)
+{
+    g_string_append_printf(list, "%s%s", index == 0 ? "" : index == count - 1 ? " and " : ", ", item);
+}
+
+/* Marks the fields whose text is not the length their link has, and says
+   what is wrong with them and what the drawing has instead. A field with
+   only the start of a length in it is not marked: it is waiting for the
+   rest. */
+static void show_problems(App *app)
+{
+    GString *unread = g_string_new(NULL);
+    GPtrArray *unjoined = g_ptr_array_new_with_free_func(g_free);
+    GPtrArray *drawn = g_ptr_array_new_with_free_func(g_free);
+
+    for (guint i = 0; i < app->fields->len; i++) {
+        const LengthField *field = &g_array_index(app->fields, LengthField, i);
+        const char *text = gtk_entry_get_text(GTK_ENTRY(field->entry));
+        GtkStyleContext *style = gtk_widget_get_style_context(field->entry);
+        double length, has = kinematics_length(app->kinematics, field->link);
+        gboolean read = parse_length(text, &length);
+
+        if (!field->typed || is_unfinished(text) || (read && length == has)) {
+            gtk_style_context_remove_class(style, GTK_STYLE_CLASS_ERROR);
+            continue;
+        }
+        gtk_style_context_add_class(style, GTK_STYLE_CLASS_ERROR);
+
+        char *name = link_name(app, field->link), *shown = format_length(has);
+        if (read) {
+            char *asked = g_strstrip(g_strdup(text));
+            g_ptr_array_add(unjoined, g_strdup_printf("%s at %s", name, asked));
+            g_free(asked);
+        } else {
+            g_string_append_printf(unread, "%s needs a number above zero. ", name);
+        }
+        g_ptr_array_add(drawn, g_strdup_printf("%s at %s", name, shown));
+        g_free(name);
+        g_free(shown);
+    }
+
+    g_free(app->problem);
+    app->problem = NULL;
+    if (drawn->len) {
+        GString *problem = g_string_new(unread->str);
+        if (unjoined->len) {
+            g_string_append(problem, "The links cannot be joined with ");
+            for (guint i = 0; i < unjoined->len; i++)
+                append_listed(problem, i, unjoined->len, g_ptr_array_index(unjoined, i));
+            g_string_append(problem, ". ");
+        }
+        g_string_append(problem, "The drawing has ");
+        for (guint i = 0; i < drawn->len; i++)
+            append_listed(problem, i, drawn->len, g_ptr_array_index(drawn, i));
+        g_string_append(problem, ".");
+        app->problem = g_string_free(problem, FALSE);
+    }
+    g_string_free(unread, TRUE);
+    g_ptr_array_free(unjoined, TRUE);
+    g_ptr_array_free(drawn, TRUE);
+    gtk_widget_queue_draw(app->area);
+}
+
+/* Takes in what a change of lengths did to the linkage. */
+static void linkage_resized(App *app)
+{
+    app->bounds = kinematics_reach(app->kinematics);
+    measure_panel(app);
+    if (app->trace) {
+        /* The path is the new linkage's, over the crank angles visited
+           before that it can still be turned to. */
+        double low, high;
+        if (trace_restart(app->trace, kinematics_crank_angle(app->kinematics), &low, &high))
+            kinematics_revisit(app->kinematics, low, high);
+    }
+    gtk_widget_queue_draw(app->area);
+}
+
+/* Gives the links these lengths, if that is a change and they can be joined. */
+static gboolean try_lengths(App *app, const double *lengths)
+{
+    gboolean change = FALSE;
+    for (guint i = 0; i < app->linkage->links->len && !change; i++)
+        change = lengths[i] != kinematics_length(app->kinematics, i);
+    return change && kinematics_set_lengths(app->kinematics, lengths);
+}
+
+static void on_length_changed(GtkEditable *editable, gpointer user_data)
+{
+    App *app = user_data;
+    guint count = app->linkage->links->len;
+    /* Every length typed, and the one typed just now on its own. */
+    double *all = g_new(double, count), *one = g_new(double, count);
+    for (guint i = 0; i < count; i++)
+        all[i] = one[i] = kinematics_length(app->kinematics, i);
+
+    for (guint i = 0; i < app->fields->len; i++) {
+        LengthField *field = &g_array_index(app->fields, LengthField, i);
+        gboolean this_one = field->entry == GTK_WIDGET(editable);
+        double length;
+        if (this_one)
+            field->typed = TRUE;
+        if (field->typed && parse_length(gtk_entry_get_text(GTK_ENTRY(field->entry)), &length)) {
+            all[field->link] = length;
+            if (this_one)
+                one[field->link] = length;
+        }
+    }
+
+    /* Together if they fit together. Failing that, a field that was left
+       holding a length that does not fit should not hold up this one. */
+    if (try_lengths(app, all) || try_lengths(app, one))
+        linkage_resized(app);
+    show_problems(app);
+    g_free(all);
+    g_free(one);
+}
+
+/* Shows a field's link at the length it has. */
+static void show_length(App *app, LengthField *field)
+{
+    char *text = format_length(kinematics_length(app->kinematics, field->link));
+    g_signal_handlers_block_by_func(field->entry, on_length_changed, app);
+    gtk_entry_set_text(GTK_ENTRY(field->entry), text);
+    g_signal_handlers_unblock_by_func(field->entry, on_length_changed, app);
+    field->typed = FALSE;
+    g_free(text);
+}
+
+/* A field left without a length in it goes back to showing its link's. */
+static gboolean on_length_focus_out(GtkWidget *entry, GdkEventFocus *event, gpointer user_data)
+{
+    App *app = user_data;
+    (void)event;
+
+    /* Closing the window takes the focus away too, with the drawing gone. */
+    if (gtk_widget_in_destruction(entry))
+        return FALSE;
+    for (guint i = 0; i < app->fields->len; i++) {
+        LengthField *field = &g_array_index(app->fields, LengthField, i);
+        if (field->entry == entry && is_unfinished(gtk_entry_get_text(GTK_ENTRY(entry)))) {
+            show_length(app, field);
+            show_problems(app);
+        }
+    }
+    return FALSE;
+}
+
+static gboolean fields_fit(const App *app)
+{
+    int natural;
+    gtk_widget_get_preferred_width(app->fields_row, NULL, &natural);
+    return natural <= gtk_widget_get_allocated_width(app->fields_scroller);
+}
+
+/* Gives the fields a scrollbar while some of them are out of sight, and at
+   other times none, so that no room is kept for one. */
+static gboolean update_fields_scrollbar(gpointer user_data)
+{
+    App *app = user_data;
+    app->scrollbar_idle = 0;
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(app->fields_scroller),
+                                   fields_fit(app) ? GTK_POLICY_EXTERNAL : GTK_POLICY_ALWAYS,
+                                   GTK_POLICY_NEVER);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_fields_allocated(GtkWidget *scroller, GdkRectangle *allocation, gpointer user_data)
+{
+    App *app = user_data;
+    GtkPolicyType policy;
+    (void)allocation;
+
+    gtk_scrolled_window_get_policy(GTK_SCROLLED_WINDOW(scroller), &policy, NULL);
+    /* Changing the policy asks for a new layout, which cannot be done from
+       inside this one. */
+    if ((policy == GTK_POLICY_EXTERNAL) != fields_fit(app) && !app->scrollbar_idle)
+        app->scrollbar_idle = g_idle_add(update_fields_scrollbar, app);
+}
+
+/* Escape takes a field back to its link's length as drawn. */
+static gboolean on_length_key(GtkWidget *entry, GdkEventKey *event, gpointer user_data)
+{
+    App *app = user_data;
+
+    if (event->keyval != GDK_KEY_Escape)
+        return FALSE;
+    for (guint i = 0; i < app->fields->len; i++) {
+        LengthField *field = &g_array_index(app->fields, LengthField, i);
+        if (field->entry == entry) {
+            show_length(app, field);
+            gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
+            show_problems(app);
+        }
+    }
+    return TRUE;
+}
+
+/* The fields for the links' lengths, in a row that scrolls sideways when
+   there are more than fit across the window. */
+static GtkWidget *make_length_fields(App *app)
+{
+    GtkWidget *row = app->fields_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+
+    app->fields = g_array_new(FALSE, FALSE, sizeof(LengthField));
+    for (guint i = 0; i < app->linkage->links->len; i++) {
+        const Link *link = &g_array_index(app->linkage->links, Link, i);
+        if (link->a == link->b)
+            continue; /* joins a joint to itself: no length to speak of */
+
+        LengthField field = {.link = i, .entry = gtk_entry_new()};
+        char *name = link_name(app, i);
+        GtkWidget *label = gtk_label_new(name);
+        gtk_label_set_mnemonic_widget(GTK_LABEL(label), field.entry);
+        gtk_entry_set_width_chars(GTK_ENTRY(field.entry), 7);
+        gtk_entry_set_max_width_chars(GTK_ENTRY(field.entry), 7);
+        gtk_entry_set_input_purpose(GTK_ENTRY(field.entry), GTK_INPUT_PURPOSE_NUMBER);
+
+        char *tip;
+        if (!kinematics_can_resize(app->kinematics, i)) {
+            gtk_widget_set_sensitive(field.entry, FALSE);
+            tip = g_strdup_printf("%s joins fixed joints that other links hold where they are, "
+                                  "so its length cannot be changed",
+                                  name);
+        } else if (app->linkage->units) {
+            tip = g_strdup_printf("Length of link %s, in %s. The drawing follows as you type; "
+                                  "Escape puts back the length drawn.",
+                                  name, app->linkage->units);
+        } else {
+            tip = g_strdup_printf("Length of link %s. The drawing follows as you type; "
+                                  "Escape puts back the length drawn.",
+                                  name);
+        }
+        gtk_widget_set_tooltip_text(field.entry, tip);
+        g_free(tip);
+        g_free(name);
+
+        g_signal_connect(field.entry, "changed", G_CALLBACK(on_length_changed), app);
+        g_signal_connect(field.entry, "focus-out-event", G_CALLBACK(on_length_focus_out), app);
+        g_signal_connect(field.entry, "key-press-event", G_CALLBACK(on_length_key), app);
+        g_array_append_val(app->fields, field);
+        show_length(app, &g_array_index(app->fields, LengthField, app->fields->len - 1));
+
+        GtkWidget *pair = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+        gtk_box_pack_start(GTK_BOX(pair), label, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(pair), field.entry, FALSE, FALSE, 0);
+        gtk_widget_set_valign(pair, GTK_ALIGN_START);
+        gtk_box_pack_start(GTK_BOX(row), pair, FALSE, FALSE, 0);
+    }
+
+    GtkWidget *scroller = app->fields_scroller = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_EXTERNAL,
+                                   GTK_POLICY_NEVER);
+    /* A scrollbar under the fields, where one over them would hide them. */
+    gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(scroller), FALSE);
+    gtk_container_add(GTK_CONTAINER(scroller), row);
+    /* A field that Tab moves to is scrolled into sight. */
+    gtk_container_set_focus_hadjustment(
+        GTK_CONTAINER(row), gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(scroller)));
+    g_signal_connect(scroller, "size-allocate", G_CALLBACK(on_fields_allocated), app);
+    return scroller;
+}
+
 static void on_pose(double crank_angle, gpointer user_data)
 {
     trace_record(user_data, crank_angle);
@@ -770,11 +1147,14 @@ int main(int argc, char **argv)
                                     "Turn the crank until it reaches a limit; "
                                     "the next run goes back the other way");
         g_signal_connect(app.run_button, "toggled", G_CALLBACK(on_run_toggled), &app);
-        GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_set_valign(app.run_button, GTK_ALIGN_START);
+        GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
         gtk_container_set_border_width(GTK_CONTAINER(bar), 6);
         gtk_box_pack_start(GTK_BOX(bar), app.run_button, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(bar), make_length_fields(&app), TRUE, TRUE, 0);
         gtk_box_pack_start(GTK_BOX(content), bar, FALSE, FALSE, 0);
 
+        gtk_widget_set_can_focus(area, TRUE);
         gtk_widget_add_events(area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
                                         GDK_POINTER_MOTION_MASK);
         g_signal_connect(area, "button-press-event", G_CALLBACK(on_button_press), &app);
@@ -787,7 +1167,12 @@ int main(int argc, char **argv)
     gtk_widget_show_all(window);
     gtk_main();
 
+    if (app.scrollbar_idle)
+        g_source_remove(app.scrollbar_idle);
     g_free(app.caption);
+    g_free(app.problem);
+    if (app.fields)
+        g_array_free(app.fields, TRUE);
     motor_free(app.motor);
     trace_free(app.trace);
     kinematics_free(app.kinematics);

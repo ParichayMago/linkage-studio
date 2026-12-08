@@ -26,16 +26,40 @@ double kinematics_crank_angle(const Kinematics *kinematics);
    early at the last pose the links allow, and returns the angle turned. */
 double kinematics_turn_crank(Kinematics *kinematics, double delta);
 
-/* Box around the poses the linkage can reach from where it was loaded,
-   measured at every quarter degree of crank and at the limits. */
+/* Box around the poses the linkage can reach from the one it is in, measured
+   at every quarter degree of crank and at the limits. */
 Bounds kinematics_reach(const Kinematics *kinematics);
 
 /* The coupler: the first link from the crank end to another moving joint,
    given with `a` at the crank end. Returns FALSE when there is none. */
 gboolean kinematics_coupler(const Kinematics *kinematics, Link *coupler);
 
+/* The length of a link, by its index in Linkage.links. */
+double kinematics_length(const Kinematics *kinematics, guint link);
+
+/* Whether a link's length can be changed. A link between two fixed joints is
+   changed by moving one of them along it, which takes an end that no other
+   such link holds in place; the crank pivot stays put if the other end can
+   move. */
+gboolean kinematics_can_resize(const Kinematics *kinematics, guint link);
+
+/* Gives every link the length in `lengths`, which has one for each of
+   Linkage.links, and moves the joints to suit: the crank keeps the angle it
+   was last turned to if the links can be joined there, and otherwise takes
+   the nearest angle where they can. Lengths that change must be finite and
+   above zero. Returns FALSE and changes nothing when a length is not
+   allowed, or when the links cannot be joined at any crank angle. The
+   reach is measured again; the watcher is not called. */
+gboolean kinematics_set_lengths(Kinematics *kinematics, const double *lengths);
+
 typedef void (*KinematicsPoseFunc)(double crank_angle, gpointer user_data);
 
 /* Calls `func` after every pose the linkage moves into from now on. One
    kinematics_turn_crank passes through a pose at least every quarter degree. */
 void kinematics_watch(Kinematics *kinematics, KinematicsPoseFunc func, gpointer user_data);
+
+/* Turns the crank from where it is up to `high` and down to `low`, as far
+   each way as the links allow, with the watcher seeing every pose, and then
+   puts the linkage back as it was. For going over old ground again after
+   kinematics_set_lengths: nothing counts as having been turned. */
+void kinematics_revisit(Kinematics *kinematics, double low, double high);

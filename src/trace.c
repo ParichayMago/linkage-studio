@@ -1,5 +1,7 @@
 #include "trace.h"
 
+#include <math.h>
+
 /* Radians of crank. Coming back to an end of the path can land a rounding
    error past it, which is not new ground. */
 #define NEW_GROUND 1e-9
@@ -18,6 +20,9 @@ struct Trace {
     GArray *poses;    /* LinkPose, in crank-angle order */
     GArray *path;     /* Point: the traced point at each of `poses` */
     double low, high; /* crank angles at the two ends of `poses` */
+    /* The crank angles visited. The same as low and high until
+       trace_restart, after which the path may cover less. */
+    double visited_low, visited_high;
 };
 
 static LinkPose current_pose(const Trace *trace)
@@ -35,6 +40,19 @@ static Point point_on(const Trace *trace, LinkPose pose)
     return point;
 }
 
+/* Begins the path afresh at the current pose. */
+static void start_path(Trace *trace, double crank_angle)
+{
+    LinkPose pose = current_pose(trace);
+    Point point = point_on(trace, pose);
+
+    g_array_set_size(trace->poses, 0);
+    g_array_set_size(trace->path, 0);
+    g_array_append_val(trace->poses, pose);
+    g_array_append_val(trace->path, point);
+    trace->low = trace->high = crank_angle;
+}
+
 Trace *trace_new(const Linkage *linkage, guint a, guint b, double along, double crank_angle)
 {
     Trace *trace = g_new0(Trace, 1);
@@ -44,13 +62,26 @@ Trace *trace_new(const Linkage *linkage, guint a, guint b, double along, double 
     trace->along = along;
     trace->poses = g_array_new(FALSE, FALSE, sizeof(LinkPose));
     trace->path = g_array_new(FALSE, FALSE, sizeof(Point));
-    trace->low = trace->high = crank_angle;
-
-    LinkPose pose = current_pose(trace);
-    Point point = point_on(trace, pose);
-    g_array_append_val(trace->poses, pose);
-    g_array_append_val(trace->path, point);
+    trace->visited_low = trace->visited_high = crank_angle;
+    start_path(trace, crank_angle);
     return trace;
+}
+
+gboolean trace_restart(Trace *trace, double crank_angle, double *low, double *high)
+{
+    start_path(trace, crank_angle);
+
+    if (trace->visited_high - trace->visited_low >= 2 * G_PI) {
+        /* Every angle has been visited: this one, and half a turn each way. */
+        trace->visited_low = crank_angle - G_PI;
+        trace->visited_high = crank_angle + G_PI;
+    } else if (crank_angle < trace->visited_low - NEW_GROUND ||
+               crank_angle > trace->visited_high + NEW_GROUND) {
+        return FALSE;
+    }
+    *low = trace->visited_low;
+    *high = trace->visited_high;
+    return TRUE;
 }
 
 void trace_free(Trace *trace)
@@ -96,6 +127,14 @@ void trace_record(Trace *trace, double crank_angle)
         g_array_prepend_val(trace->poses, pose);
         g_array_prepend_val(trace->path, point);
         trace->low = crank_angle;
+    }
+
+    /* Beyond what was visited before, everything on the path has been
+       visited now. */
+    if (crank_angle > trace->visited_high + NEW_GROUND ||
+        crank_angle < trace->visited_low - NEW_GROUND) {
+        trace->visited_low = fmin(trace->visited_low, trace->low);
+        trace->visited_high = fmax(trace->visited_high, trace->high);
     }
 }
 

@@ -22,6 +22,25 @@
     " \"links\": [[\"A\", \"B\"], [\"B\", \"C\"], [\"C\", \"D\"], [\"D\", \"A\"], [\"B\", \"D\"]]," \
     " \"driver\": [\"A\", \"B\"]}"
 
+/* The fixture's four-bar with a third ground pivot E, held to D alone, and a
+   link from a joint to itself. */
+#define FRAME_CHAIN \
+    "{\"joints\": {\"A\": [0, 0], \"B\": [15, 20], \"C\": [65, 30], \"D\": [80, 0]," \
+    " \"E\": [80, -30]}," \
+    " \"fixed\": [\"A\", \"D\", \"E\"]," \
+    " \"links\": [[\"A\", \"B\"], [\"B\", \"C\"], [\"C\", \"D\"], [\"D\", \"A\"]," \
+    " [\"D\", \"E\"], [\"B\", \"B\"]]," \
+    " \"driver\": [\"A\", \"B\"]}"
+
+/* The same with E held to A as well, so that the three pivots brace each other. */
+#define FRAME_TRIANGLE \
+    "{\"joints\": {\"A\": [0, 0], \"B\": [15, 20], \"C\": [65, 30], \"D\": [80, 0]," \
+    " \"E\": [80, -30]}," \
+    " \"fixed\": [\"A\", \"D\", \"E\"]," \
+    " \"links\": [[\"A\", \"B\"], [\"B\", \"C\"], [\"C\", \"D\"], [\"D\", \"A\"]," \
+    " [\"D\", \"E\"], [\"E\", \"A\"]]," \
+    " \"driver\": [\"A\", \"B\"]}"
+
 #define NO_DRIVER \
     "{\"joints\": {\"A\": [0, 0], \"B\": [15, 20]}, \"fixed\": [\"A\"], \"links\": [[\"A\", \"B\"]]}"
 
@@ -259,6 +278,301 @@ static void test_rejects_undrivable_linkages(void)
     assert_cannot_drive(DANGLING);
 }
 
+static void assert_point(Point point, double x, double y)
+{
+    g_assert_cmpfloat_with_epsilon(point.x, x, 1e-9);
+    g_assert_cmpfloat_with_epsilon(point.y, y, 1e-9);
+}
+
+static void assert_joint_at(const Linkage *linkage, guint index, double x, double y)
+{
+    assert_point((Point){joint(linkage, index)->x, joint(linkage, index)->y}, x, y);
+}
+
+/* Links of the fixture and of the linkages made from it, in file order. */
+enum { AB, BC, CD, DA, DE };
+
+static double *current_lengths(const Linkage *linkage, const Kinematics *kinematics)
+{
+    double *lengths = g_new(double, linkage->links->len);
+    for (guint i = 0; i < linkage->links->len; i++)
+        lengths[i] = kinematics_length(kinematics, i);
+    return lengths;
+}
+
+/* Changes the length of one link and leaves the others as they are. */
+static gboolean resize(const Linkage *linkage, Kinematics *kinematics, guint link, double length)
+{
+    double *lengths = current_lengths(linkage, kinematics);
+    lengths[link] = length;
+    gboolean fits = kinematics_set_lengths(kinematics, lengths);
+    g_free(lengths);
+    return fits;
+}
+
+static Point *joint_positions(const Linkage *linkage)
+{
+    Point *positions = g_new(Point, linkage->joints->len);
+    for (guint i = 0; i < linkage->joints->len; i++)
+        positions[i] = (Point){joint(linkage, i)->x, joint(linkage, i)->y};
+    return positions;
+}
+
+/* Turns the crank as far as it goes each way and back, checking every pose. */
+static void check_every_pose(const Linkage *linkage, Kinematics *kinematics)
+{
+    double *lengths = current_lengths(linkage, kinematics);
+    Bounds reach = kinematics_reach(kinematics);
+    double start = kinematics_crank_angle(kinematics);
+    const double turns[] = {2 * G_PI, -4 * G_PI};
+
+    for (guint i = 0; i < G_N_ELEMENTS(turns); i++) {
+        for (int step = 0; step < 720; step++) {
+            kinematics_turn_crank(kinematics, turns[i] / 720);
+            assert_pose_is_valid(linkage, lengths, reach);
+        }
+    }
+    kinematics_turn_crank(kinematics, start - kinematics_crank_angle(kinematics));
+    g_free(lengths);
+}
+
+static void count_pose(double crank_angle, gpointer user_data)
+{
+    (void)crank_angle;
+    (*(guint *)user_data)++;
+}
+
+static void test_lengths_resize_links(void)
+{
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    double angle = kinematics_crank_angle(kinematics);
+    guint watched = 0;
+    kinematics_watch(kinematics, count_pose, &watched);
+
+    g_assert_cmpfloat_with_epsilon(kinematics_length(kinematics, AB), 25, 1e-12);
+    g_assert_cmpfloat_with_epsilon(kinematics_length(kinematics, BC), sqrt(2600), 1e-12);
+    for (guint i = 0; i < linkage->links->len; i++)
+        g_assert_true(kinematics_can_resize(kinematics, i));
+
+    /* The same lengths again change nothing. */
+    double *lengths = current_lengths(linkage, kinematics);
+    g_assert_true(kinematics_set_lengths(kinematics, lengths));
+    g_assert_cmpfloat(joint(linkage, C)->x, ==, 65);
+    g_assert_cmpfloat(joint(linkage, C)->y, ==, 30);
+
+    /* The coupler and the rocker together: the crank stays where it is and
+       C goes to where the new links meet, on the side it was on. */
+    lengths[BC] = 60;
+    lengths[CD] = 40;
+    g_assert_true(kinematics_set_lengths(kinematics, lengths));
+    g_free(lengths);
+    g_assert_cmpfloat(kinematics_length(kinematics, BC), ==, 60);
+    g_assert_cmpfloat(kinematics_length(kinematics, CD), ==, 40);
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, angle);
+    assert_joint_at(linkage, B, 15, 20);
+    g_assert_cmpfloat(joint(linkage, D)->x, ==, 80);
+    g_assert_cmpfloat(joint(linkage, D)->y, ==, 0);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), 60, 1e-9);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, C, D), 40, 1e-9);
+    g_assert_cmpfloat(side(linkage, B, D, C), >, 0);
+    check_every_pose(linkage, kinematics);
+
+    /* The crank: its end stays on the same line out of the pivot. */
+    kinematics_turn_crank(kinematics, angle - kinematics_crank_angle(kinematics));
+    g_assert_true(resize(linkage, kinematics, AB, 15));
+    assert_joint_at(linkage, B, 9, 12);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), 60, 1e-9);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, C, D), 40, 1e-9);
+    check_every_pose(linkage, kinematics);
+
+    /* The reach is that of the new linkage: its crank is now short enough
+       to go all the way round, so the reach takes in the crank's circle. */
+    Bounds reach = kinematics_reach(kinematics);
+    g_assert_cmpfloat_with_epsilon(reach.min_x, -15, 1e-3);
+    g_assert_cmpfloat_with_epsilon(reach.min_y, -15, 1e-3);
+    g_assert_cmpfloat_with_epsilon(kinematics_turn_crank(kinematics, 2 * G_PI), 2 * G_PI, 1e-12);
+
+    /* Changing lengths is not a move for the watcher to follow. */
+    watched = 0;
+    g_assert_true(resize(linkage, kinematics, BC, 61));
+    g_assert_cmpuint(watched, ==, 0);
+
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
+static void test_lengths_reject_what_cannot_be(void)
+{
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    kinematics_turn_crank(kinematics, 0.2);
+    double angle = kinematics_crank_angle(kinematics);
+    double *lengths = current_lengths(linkage, kinematics);
+    Point *positions = joint_positions(linkage);
+    Bounds reach = kinematics_reach(kinematics);
+
+    /* Not lengths; too short to reach from B to D at any crank angle; too
+       long to fold between them; and too large to work with at all. */
+    const double bad[] = {0, -3, NAN, INFINITY, 5, 200, 1e200, 1e300};
+    for (guint i = 0; i < G_N_ELEMENTS(bad); i++) {
+        g_assert_false(resize(linkage, kinematics, BC, bad[i]));
+
+        double *after = current_lengths(linkage, kinematics);
+        Point *positions_after = joint_positions(linkage);
+        Bounds reach_after = kinematics_reach(kinematics);
+        g_assert_cmpmem(after, linkage->links->len * sizeof(double), lengths,
+                        linkage->links->len * sizeof(double));
+        g_assert_cmpmem(positions_after, linkage->joints->len * sizeof(Point), positions,
+                        linkage->joints->len * sizeof(Point));
+        g_assert_cmpmem(&reach_after, sizeof reach_after, &reach, sizeof reach);
+        g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, angle);
+        g_free(after);
+        g_free(positions_after);
+    }
+    /* A bad length spoils the good ones given with it. */
+    double *mixed = current_lengths(linkage, kinematics);
+    mixed[CD] = 40;
+    mixed[BC] = 0;
+    g_assert_false(kinematics_set_lengths(kinematics, mixed));
+    g_assert_cmpfloat(kinematics_length(kinematics, CD), ==, lengths[CD]);
+    g_free(mixed);
+
+    /* The linkage still works as it did. */
+    check_every_pose(linkage, kinematics);
+
+    g_free(lengths);
+    g_free(positions);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
+static void test_lengths_keep_crank_as_near_as_they_can(void)
+{
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    double angle = kinematics_crank_angle(kinematics);
+    double bc = kinematics_length(kinematics, BC), cd = kinematics_length(kinematics, CD);
+
+    /* A coupler of 30 cannot reach from B to C with the crank at the file's
+       53 degrees. The crank comes down to where it first can: B, C and D in
+       line. */
+    g_assert_true(resize(linkage, kinematics, BC, 30));
+    double limit = acos((25 * 25 + 80 * 80 - (30 + cd) * (30 + cd)) / (2 * 25 * 80));
+    g_assert_cmpfloat(limit, <, angle);
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), limit, 1e-6);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, A, B), 25, 1e-9);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), 30, 1e-4);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, C, D), cd, 1e-4);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, D), 30 + cd, 1e-6);
+
+    /* It has not forgotten where it was put: lengths that fit there again
+       bring it back, whatever was tried in between. */
+    g_assert_true(resize(linkage, kinematics, BC, 45));
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, angle);
+    Point *by_way_of_30 = joint_positions(linkage);
+    g_assert_true(resize(linkage, kinematics, BC, bc));
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, angle);
+    assert_joint_at(linkage, B, 15, 20);
+    assert_joint_at(linkage, C, 65, 30);
+    g_assert_true(resize(linkage, kinematics, BC, 45));
+    Point *direct = joint_positions(linkage);
+    g_assert_cmpmem(by_way_of_30, linkage->joints->len * sizeof(Point), direct,
+                    linkage->joints->len * sizeof(Point));
+    g_free(by_way_of_30);
+    g_free(direct);
+
+    /* Turning the crank by hand puts it somewhere new to stay. */
+    g_assert_true(resize(linkage, kinematics, BC, 30));
+    g_assert_cmpfloat_with_epsilon(kinematics_turn_crank(kinematics, -0.1), -0.1, 1e-12);
+    g_assert_true(resize(linkage, kinematics, BC, bc));
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), limit - 0.1, 1e-6);
+
+    /* Going over old ground again is not turning it by hand. */
+    guint watched = 0;
+    kinematics_watch(kinematics, count_pose, &watched);
+    double turned_to = kinematics_crank_angle(kinematics);
+    g_assert_true(resize(linkage, kinematics, BC, 24));
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), <, turned_to - 0.1);
+    Point *before = joint_positions(linkage);
+    double at = kinematics_crank_angle(kinematics);
+    kinematics_revisit(kinematics, at - 0.2, at + 0.2);
+    Point *after = joint_positions(linkage);
+    g_assert_cmpmem(after, linkage->joints->len * sizeof(Point), before,
+                    linkage->joints->len * sizeof(Point));
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, at);
+    /* Down 0.2 at a pose every quarter degree; up, the links stop it at once. */
+    g_assert_cmpuint(watched, >=, 45);
+    g_assert_cmpuint(watched, <=, 49);
+    g_assert_true(resize(linkage, kinematics, BC, bc));
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, turned_to);
+    g_free(before);
+    g_free(after);
+
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
+static void test_lengths_move_fixed_joints(void)
+{
+    /* The frame of the fixture: D moves along the frame and the crank pivot
+       stays. */
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    double angle = kinematics_crank_angle(kinematics);
+    double cd = kinematics_length(kinematics, CD);
+    g_assert_true(resize(linkage, kinematics, DA, 90));
+    g_assert_cmpfloat(kinematics_length(kinematics, DA), ==, 90);
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, angle);
+    assert_joint_at(linkage, A, 0, 0);
+    assert_joint_at(linkage, B, 15, 20);
+    assert_joint_at(linkage, D, 90, 0);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, C, D), cd, 1e-9);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), sqrt(2600), 1e-9);
+    check_every_pose(linkage, kinematics);
+    /* Too far apart for the other three links to span. */
+    g_assert_false(resize(linkage, kinematics, DA, 120));
+    assert_joint_at(linkage, D, 90, 0);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+
+    /* D is held by E as well, so the frame D-A moves A, crank and all, and
+       D-E moves E. A link from a joint to itself has no length to change. */
+    linkage = load_text(FRAME_CHAIN);
+    kinematics = drive(linkage);
+    enum { E = 4, BB = 5 };
+    g_assert_true(kinematics_can_resize(kinematics, DA));
+    g_assert_true(kinematics_can_resize(kinematics, DE));
+    g_assert_false(kinematics_can_resize(kinematics, BB));
+    g_assert_false(resize(linkage, kinematics, BB, 1));
+    g_assert_true(resize(linkage, kinematics, DA, 70));
+    assert_joint_at(linkage, A, 10, 0);
+    assert_joint_at(linkage, B, 25, 20);
+    assert_joint_at(linkage, D, 80, 0);
+    assert_joint_at(linkage, E, 80, -30);
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, angle);
+    g_assert_true(resize(linkage, kinematics, DE, 45));
+    assert_joint_at(linkage, D, 80, 0);
+    assert_joint_at(linkage, E, 80, -45);
+    check_every_pose(linkage, kinematics);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+
+    /* Three pivots that brace each other: no side can change alone. */
+    linkage = load_text(FRAME_TRIANGLE);
+    kinematics = drive(linkage);
+    enum { EA = 5 };
+    g_assert_false(kinematics_can_resize(kinematics, DA));
+    g_assert_false(kinematics_can_resize(kinematics, DE));
+    g_assert_false(kinematics_can_resize(kinematics, EA));
+    g_assert_true(kinematics_can_resize(kinematics, BC));
+    g_assert_false(resize(linkage, kinematics, DA, 70));
+    assert_joint_at(linkage, D, 80, 0);
+    g_assert_true(resize(linkage, kinematics, BC, 60));
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
 static void record_pose(double crank_angle, gpointer user_data)
 {
     trace_record(user_data, crank_angle);
@@ -274,12 +588,6 @@ static Trace *trace_coupler(Linkage *linkage, Kinematics *kinematics)
     Trace *trace = trace_new(linkage, coupler.a, coupler.b, 0.5, kinematics_crank_angle(kinematics));
     kinematics_watch(kinematics, record_pose, trace);
     return trace;
-}
-
-static void assert_point(Point point, double x, double y)
-{
-    g_assert_cmpfloat_with_epsilon(point.x, x, 1e-9);
-    g_assert_cmpfloat_with_epsilon(point.y, y, 1e-9);
 }
 
 static void assert_at_coupler_middle(const Linkage *linkage, Point point)
@@ -415,6 +723,138 @@ static void test_trace_follows_moved_point(void)
 
     trace_free(traces[0]);
     trace_free(traces[1]);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
+/* What the viewer does after a change of lengths. Returns whether the crank
+   is among the angles visited, and sets `low` and `high` to them if so. */
+static gboolean redraw_trace(Trace *trace, Kinematics *kinematics, double *low, double *high)
+{
+    if (!trace_restart(trace, kinematics_crank_angle(kinematics), low, high))
+        return FALSE;
+    kinematics_revisit(kinematics, *low, *high);
+    return TRUE;
+}
+
+static void test_trace_is_redrawn_for_new_lengths(void)
+{
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    Trace *trace = trace_coupler(linkage, kinematics);
+    const double degree = G_PI / 180;
+    double start = kinematics_crank_angle(kinematics), bc = kinematics_length(kinematics, BC);
+    double low, high;
+    guint count, visited_count, again;
+
+    kinematics_turn_crank(kinematics, 20 * degree);
+    kinematics_turn_crank(kinematics, -40 * degree);
+    trace_path(trace, &visited_count);
+    g_assert_cmpuint(visited_count, >=, 161);
+
+    /* A longer coupler: the path is the new linkage's over the same crank
+       angles, from the low end of them to the high. */
+    g_assert_true(resize(linkage, kinematics, BC, 60));
+    g_assert_true(redraw_trace(trace, kinematics, &low, &high));
+    g_assert_cmpfloat_with_epsilon(low, start - 20 * degree, 1e-12);
+    g_assert_cmpfloat_with_epsilon(high, start + 20 * degree, 1e-12);
+    const Point *path = trace_path(trace, &count);
+    g_assert_cmpuint(count, >=, visited_count - 2);
+    g_assert_cmpuint(count, <=, visited_count + 2);
+    assert_at_coupler_middle(linkage, path[0]);
+    Point low_end = path[0], high_end = path[count - 1];
+    kinematics_turn_crank(kinematics, 40 * degree);
+    assert_at_coupler_middle(linkage, high_end);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), 60, 1e-9);
+    g_assert_cmpfloat(hypot(high_end.x - low_end.x, high_end.y - low_end.y), >, 5);
+    /* All of it old ground. */
+    path = trace_path(trace, &again);
+    g_assert_cmpuint(again, ==, count);
+    kinematics_turn_crank(kinematics, -40 * degree);
+
+    /* A coupler that stops the crank partway through those angles: the path
+       covers what can be reached of them, which ends at the crank. */
+    g_assert_true(resize(linkage, kinematics, BC, 36));
+    g_assert_true(redraw_trace(trace, kinematics, &low, &high));
+    path = trace_path(trace, &count);
+    assert_at_coupler_middle(linkage, path[0]);
+    kinematics_turn_crank(kinematics, 40 * degree);
+    double limit = kinematics_crank_angle(kinematics);
+    g_assert_cmpfloat(limit, >, low + 5 * degree);
+    g_assert_cmpfloat(limit, <, high - 5 * degree);
+    path = trace_path(trace, &again);
+    g_assert_cmpuint(again, ==, count);
+    g_assert_cmpfloat_with_epsilon(count, (limit - low) / (degree / 4), 3);
+    assert_at_coupler_middle(linkage, path[count - 1]);
+    kinematics_turn_crank(kinematics, low - limit);
+
+    /* The rest comes back with a coupler that reaches it. */
+    g_assert_true(resize(linkage, kinematics, BC, bc));
+    g_assert_true(redraw_trace(trace, kinematics, &low, &high));
+    g_assert_cmpfloat_with_epsilon(low, start - 20 * degree, 1e-9);
+    g_assert_cmpfloat_with_epsilon(high, start + 20 * degree, 1e-9);
+    path = trace_path(trace, &count);
+    g_assert_cmpuint(count, >=, visited_count - 2);
+    g_assert_cmpuint(count, <=, visited_count + 2);
+    assert_at_coupler_middle(linkage, path[0]);
+    g_assert_cmpfloat(hypot(path[0].x - low_end.x, path[0].y - low_end.y), >, 1);
+    high_end = path[count - 1];
+    kinematics_turn_crank(kinematics, 40 * degree);
+    assert_at_coupler_middle(linkage, high_end);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), bc, 1e-9);
+
+    trace_free(trace);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+
+    /* Lengths that leave the crank outside the angles visited: the path
+       starts where the crank is, and grows from there as it is turned. */
+    linkage = load(FOUR_BAR);
+    kinematics = drive(linkage);
+    trace = trace_coupler(linkage, kinematics);
+    g_assert_true(resize(linkage, kinematics, BC, 30));
+    g_assert_false(redraw_trace(trace, kinematics, &low, &high));
+    limit = kinematics_crank_angle(kinematics);
+    g_assert_cmpfloat(limit, <, start - 5 * degree);
+    path = trace_path(trace, &count);
+    g_assert_cmpuint(count, ==, 1);
+    assert_at_coupler_middle(linkage, path[0]);
+    kinematics_turn_crank(kinematics, -5 * degree);
+    path = trace_path(trace, &count);
+    g_assert_cmpuint(count, >=, 21);
+    assert_at_coupler_middle(linkage, path[0]);
+    /* Visited now: from there up to where the crank began. */
+    g_assert_true(resize(linkage, kinematics, BC, bc));
+    g_assert_true(redraw_trace(trace, kinematics, &low, &high));
+    g_assert_cmpfloat_with_epsilon(low, limit - 5 * degree, 1e-9);
+    g_assert_cmpfloat(high, ==, start);
+
+    trace_free(trace);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+
+    /* A curve that has closed stays closed, whatever turn the crank is on. */
+    linkage = load_text(CRANK_ROCKER);
+    kinematics = drive(linkage);
+    trace = trace_coupler(linkage, kinematics);
+    kinematics_turn_crank(kinematics, 5 * G_PI);
+    g_assert_true(resize(linkage, kinematics, BC, 38));
+    g_assert_true(redraw_trace(trace, kinematics, &low, &high));
+    g_assert_cmpfloat_with_epsilon(high - low, 2 * G_PI, 1e-9);
+    path = trace_path(trace, &count);
+    g_assert_cmpuint(count, >=, 1440);
+    g_assert_cmpuint(count, <=, 1442);
+    g_assert_cmpfloat(hypot(path[0].x - path[count - 1].x, path[0].y - path[count - 1].y), <, 0.1);
+    /* It runs from half a turn behind the crank to half a turn ahead, so a
+       quarter turn ahead is three quarters of the way along it. */
+    Point ahead = path[count * 3 / 4];
+    kinematics_turn_crank(kinematics, G_PI / 2);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), 38, 1e-9);
+    g_assert_cmpfloat_with_epsilon(ahead.x, (joint(linkage, B)->x + joint(linkage, C)->x) / 2, 0.1);
+    g_assert_cmpfloat_with_epsilon(ahead.y, (joint(linkage, B)->y + joint(linkage, C)->y) / 2, 0.1);
+    g_assert_cmpfloat(hypot(ahead.x - path[0].x, ahead.y - path[0].y), >, 1);
+
+    trace_free(trace);
     kinematics_free(kinematics);
     linkage_free(linkage);
 }
@@ -578,8 +1018,14 @@ int main(int argc, char **argv)
     g_test_add_func("/kinematics/crank-rocker-turns-fully", test_crank_rocker_turns_fully);
     g_test_add_func("/kinematics/braced-linkage-does-not-move", test_braced_linkage_does_not_move);
     g_test_add_func("/kinematics/rejects-undrivable-linkages", test_rejects_undrivable_linkages);
+    g_test_add_func("/lengths/resize-links", test_lengths_resize_links);
+    g_test_add_func("/lengths/reject-what-cannot-be", test_lengths_reject_what_cannot_be);
+    g_test_add_func("/lengths/keep-crank-as-near-as-they-can",
+                    test_lengths_keep_crank_as_near_as_they_can);
+    g_test_add_func("/lengths/move-fixed-joints", test_lengths_move_fixed_joints);
     g_test_add_func("/trace/grows-with-new-ground-only", test_trace_grows_with_new_ground_only);
     g_test_add_func("/trace/follows-moved-point", test_trace_follows_moved_point);
+    g_test_add_func("/trace/is-redrawn-for-new-lengths", test_trace_is_redrawn_for_new_lengths);
     g_test_add_func("/trace/closes-after-full-turn", test_trace_closes_after_full_turn);
     g_test_add_func("/motor/runs-from-limit-to-limit", test_motor_runs_from_limit_to_limit);
     g_test_add_func("/motor/turns-back-when-started-at-limit", test_motor_turns_back_when_started_at_limit);

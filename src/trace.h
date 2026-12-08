@@ -26,6 +26,15 @@ void trace_move(Trace *trace, double along);
 /* Call after each move of the linkage, with the crank angle it is now at. */
 void trace_record(Trace *trace, double crank_angle);
 
+/* For when the linkage has been given other link lengths, which makes every
+   pose on the path out of date: starts the path again from the current
+   pose. The crank angles visited are still remembered. When the crank is
+   among them, returns TRUE and the range of them in `low` and `high`: the
+   path is drawn over them again by moving the linkage through that range
+   and calling trace_record. When the new lengths have put the crank outside
+   them, returns FALSE, and the path grows from where the crank is. */
+gboolean trace_restart(Trace *trace, double crank_angle, double *low, double *high);
+
 /* Where the traced point is now. */
 Point trace_point(const Trace *trace);
 
