@@ -16,9 +16,9 @@ The point starts at the middle of the coupler. Drag it to move it along the coup
 
 Click the coupler itself, on a stretch clear of the dot, and a curve lands at that spot while the point stays where it is. The curve is the path that spot of the coupler takes over the crank positions already visited, drawn thinner than the point's curve and in the same colour, and it grows with the point's curve as the crank turns. Each click drops another, and a second click on the same spot adds nothing. A dropped curve has no dot and cannot be moved. A click within 10 px of a joint drops the curve on the joint. The click may be up to 10 px to either side of the coupler. Within 16 px of the crank end it takes the crank instead, and where the crank and the coupler are both in reach, as when one is folded over the other, it goes to the one whose line is nearer.
 
-Beside the "Clear paths" button, a button shows the point's colour as a dot and opens a menu of six colours: green, purple, red, pink, teal and brown. Picking one recolours the point, its curve and the dropped curves at once.
+After the "Clear paths" button, a button shows the point's colour as a dot and opens a menu of six colours: green, purple, red, pink, teal and brown. Picking one recolours the point, its curve and the dropped curves at once.
 
-The "Clear paths" button beside the "Run crank" toggle wipes the point's curve, removes the dropped curves and forgets the crank positions visited, so moving the point afterwards, or a new length, brings none of the old curves back. The point's curve starts again from where the crank is, and a run in progress carries on drawing it.
+The "Clear paths" button after the speed slider wipes the point's curve, removes the dropped curves and forgets the crank positions visited, so moving the point afterwards, or a new length, brings none of the old curves back. The point's curve starts again from where the crank is, and a run in progress carries on drawing it.
 
 After the colour button there is a field for the length of each link, named by the joints it joins. Type a length and the drawing follows at every keystroke, with no Enter needed:
 
@@ -27,11 +27,11 @@ After the colour button there is a field for the length of each link, named by t
 - A length that will not do (not a number above zero, or one the links cannot be joined with at any crank angle) turns its field red, a line under the caption says what is wrong, and the drawing keeps the last lengths that worked. The other fields go on working meanwhile. A field with nothing in it yet is just waiting.
 - Escape puts a field back to the length drawn, and so does leaving it empty.
 - The link between two fixed joints is changed by moving one of them along it, the crank's own pivot only if the other cannot move. Where fixed joints brace each other, so that neither end is free to move, the field is greyed out.
-- When there are more fields than fit across the window, the row scrolls sideways.
+- The fields sit beside the buttons while the window is wide enough for all of them. In a narrower window, such as the one the viewer opens with, they drop to a row of their own under the buttons, and go back up when the window is widened. When there are more fields than fit across the window even so, that row scrolls sideways. A field keeps the focus and what was typed in it as it moves.
 
 The lengths are kept by saving the linkage from the File menu.
 
-The "Run crank" toggle turns the crank by itself at 45° a second. It switches itself off when the crank reaches a limit, and the next run goes back the other way; a crank with no limits runs until the toggle is switched off. Switching it off partway, or taking hold of the crank, stops the run, and the next one carries on the same way. The traced point can be moved during a run: while it is held it stays at the spot on the coupler nearest the pointer, sliding along as the coupler moves under it.
+The "Run crank" toggle turns the crank by itself, at the speed set on the slider beside it: 45° a second to begin with, and anywhere from 5° to 360° a second. The speed is written next to the slider. Moving the slider changes the speed of a run in progress at once, and the setting stays as it is when a fixture is picked or a file is opened; it is not saved in a file. With the slider in focus, the arrow keys change the speed by 5° a second. The toggle switches itself off when the crank reaches a limit, and the next run goes back the other way; a crank with no limits runs until the toggle is switched off. Switching it off partway, or taking hold of the crank, stops the run, and the next one carries on the same way. The traced point can be moved during a run: while it is held it stays at the spot on the coupler nearest the pointer, sliding along as the coupler moves under it.
 
 ### Fixtures
 

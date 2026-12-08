@@ -14,6 +14,10 @@ typedef struct Motor Motor;
 Motor *motor_new(Kinematics *kinematics, double speed);
 void motor_free(Motor *motor);
 
+/* Changes the speed, in radians per second, of the run in progress and of
+   those to come. */
+void motor_set_speed(Motor *motor, double speed);
+
 /* Begins a run. */
 void motor_start(Motor *motor);
 

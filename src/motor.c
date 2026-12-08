@@ -28,6 +28,11 @@ void motor_free(Motor *motor)
     g_free(motor);
 }
 
+void motor_set_speed(Motor *motor, double speed)
+{
+    motor->speed = speed;
+}
+
 void motor_start(Motor *motor)
 {
     motor->travelled = 0;

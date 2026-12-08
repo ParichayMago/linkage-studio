@@ -70,7 +70,16 @@ static const struct {
    on the joint: about where the two dots would start to overlap. */
 #define SNAP_DISTANCE 10.0
 
-#define RUN_SPEED (G_PI / 4) /* radians of crank per second when it runs itself */
+/* Degrees of crank per second when it runs itself: what the speed slider
+   starts at, and the ends of it. */
+#define DEFAULT_SPEED 45.0
+#define MIN_SPEED 5.0
+#define MAX_SPEED 360.0
+#define SPEED_STEP 5.0   /* degrees per second for an arrow key on the slider */
+#define SPEED_WIDTH 170  /* px across the slider, with the speed written beside it */
+#define TOOLBAR_BORDER 6   /* px kept free around the toolbar */
+#define TOOLBAR_GAP 18     /* px between the things in a row of the toolbar */
+#define TOOLBAR_ROW_GAP 6  /* px between its two rows, when it is wrapped */
 /* Longest time one frame may move the crank for, so that a stalled frame
    does not show as a jump. */
 #define MAX_FRAME_SECONDS 0.05
@@ -112,7 +121,12 @@ typedef struct {
 typedef struct {
     GtkWidget *window;
     GtkWidget *content; /* the box that holds the menu bar, the toolbar and the drawing */
-    GtkWidget *toolbar; /* NULL when the linkage cannot be driven */
+    /* A box of the buttons and then the length fields: side by side, or
+       one over the other when the fields have no room beside the buttons.
+       NULL when the linkage cannot be driven. */
+    GtkWidget *toolbar;
+    GtkWidget *buttons; /* the box of what comes before the fields in it */
+    guint wrap_idle;    /* a pending update_toolbar_rows, else 0 */
     /* The file that Save writes to. NULL until the linkage has been saved
        when it is a fixture, shown for want of a file to open or picked from
        the Fixtures menu, which is somewhere to start from and not the
@@ -152,6 +166,9 @@ typedef struct {
     double pointer_x, pointer_y; /* where the pointer last was during a drag */
 
     Motor *motor;          /* runs the crank; NULL when the linkage cannot be driven */
+    /* Degrees of crank per second that the motor runs at. The slider sets
+       it, and it stays as it is set when another linkage is shown. */
+    double speed;
     GtkWidget *area;       /* where the linkage is drawn */
     GtkWidget *run_button; /* the toggle that runs the crank; NULL without a motor */
     guint tick_id;         /* frame callback of a run in progress, else 0 */
@@ -892,6 +909,38 @@ static void on_run_toggled(GtkToggleButton *button, gpointer user_data)
     }
 }
 
+static void on_speed_changed(GtkRange *range, gpointer user_data)
+{
+    App *app = user_data;
+
+    app->speed = gtk_range_get_value(range);
+    motor_set_speed(app->motor, app->speed * G_PI / 180);
+}
+
+/* Writes a speed as the slider shows it. */
+static char *on_format_speed(GtkScale *scale, double value, gpointer user_data)
+{
+    (void)scale;
+    (void)user_data;
+    return g_strdup_printf("%.0f\302\260/s", value);
+}
+
+/* A slider for the speed the crank runs at. */
+static GtkWidget *make_speed_slider(App *app)
+{
+    GtkWidget *slider = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, MIN_SPEED, MAX_SPEED,
+                                                 SPEED_STEP);
+    gtk_scale_set_digits(GTK_SCALE(slider), 0);
+    gtk_scale_set_value_pos(GTK_SCALE(slider), GTK_POS_RIGHT);
+    gtk_range_set_value(GTK_RANGE(slider), app->speed);
+    gtk_widget_set_size_request(slider, SPEED_WIDTH, -1);
+    gtk_widget_set_tooltip_text(slider, "How fast the crank runs, in degrees a second");
+    atk_object_set_name(gtk_widget_get_accessible(slider), "Crank speed");
+    g_signal_connect(slider, "format-value", G_CALLBACK(on_format_speed), NULL);
+    g_signal_connect(slider, "value-changed", G_CALLBACK(on_speed_changed), app);
+    return slider;
+}
+
 static void on_clear_paths(GtkButton *button, gpointer user_data)
 {
     App *app = user_data;
@@ -1342,19 +1391,70 @@ static char *make_caption(const App *app, const GError *undriven)
     return g_string_free(caption, FALSE);
 }
 
+/* Whether a toolbar `width` px across has room for the length fields
+   beside the buttons. */
+static gboolean toolbar_fits(const App *app, int width)
+{
+    int buttons, fields;
+    gtk_widget_get_preferred_width(app->buttons, NULL, &buttons);
+    gtk_widget_get_preferred_width(app->fields_row, NULL, &fields);
+    return buttons + TOOLBAR_GAP + fields <= width - 2 * TOOLBAR_BORDER;
+}
+
+static gboolean toolbar_is_wrapped(const App *app)
+{
+    return gtk_orientable_get_orientation(GTK_ORIENTABLE(app->toolbar)) ==
+           GTK_ORIENTATION_VERTICAL;
+}
+
+/* Lays the toolbar out for a width, once its widgets are shown: the fields
+   beside the buttons where there is room for them all, and otherwise in a
+   row of their own underneath, which scrolls if it is still too long. */
+static void arrange_toolbar(App *app, int width)
+{
+    gboolean fits = toolbar_fits(app, width);
+    gtk_orientable_set_orientation(GTK_ORIENTABLE(app->toolbar),
+                                   fits ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL);
+    gtk_box_set_spacing(GTK_BOX(app->toolbar), fits ? TOOLBAR_GAP : TOOLBAR_ROW_GAP);
+}
+
+static gboolean update_toolbar_rows(gpointer user_data)
+{
+    App *app = user_data;
+    app->wrap_idle = 0;
+    arrange_toolbar(app, gtk_widget_get_allocated_width(app->toolbar));
+    return G_SOURCE_REMOVE;
+}
+
+static void on_toolbar_allocated(GtkWidget *toolbar, GdkRectangle *allocation, gpointer user_data)
+{
+    App *app = user_data;
+    (void)toolbar;
+
+    /* As with the fields' scrollbar, a new layout has to wait for this one
+       to be over. */
+    if (toolbar_is_wrapped(app) == toolbar_fits(app, allocation->width) && !app->wrap_idle)
+        app->wrap_idle = g_idle_add(update_toolbar_rows, app);
+}
+
 /* The buttons and fields that work the linkage, which has to be one that
    can be driven. */
 static GtkWidget *make_toolbar(App *app)
 {
-    GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
-    gtk_container_set_border_width(GTK_CONTAINER(bar), 6);
+    GtkWidget *toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, TOOLBAR_GAP);
+    GtkWidget *bar = app->buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, TOOLBAR_GAP);
+    gtk_container_set_border_width(GTK_CONTAINER(toolbar), TOOLBAR_BORDER);
 
     app->run_button = gtk_toggle_button_new_with_mnemonic("_Run crank");
     gtk_widget_set_tooltip_text(app->run_button, "Turn the crank until it reaches a limit; "
                                                  "the next run goes back the other way");
     g_signal_connect(app->run_button, "toggled", G_CALLBACK(on_run_toggled), app);
-    gtk_widget_set_valign(app->run_button, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(bar), app->run_button, FALSE, FALSE, 0);
+    /* With its slider, which sits level with the middle of the button. */
+    GtkWidget *run = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(run), app->run_button, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(run), make_speed_slider(app), FALSE, FALSE, 0);
+    gtk_widget_set_valign(run, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(bar), run, FALSE, FALSE, 0);
     if (app->trace) {
         GtkWidget *clear_button = gtk_button_new_with_mnemonic("_Clear paths");
         gtk_widget_set_tooltip_text(clear_button,
@@ -1368,8 +1468,10 @@ static GtkWidget *make_toolbar(App *app)
         gtk_widget_set_valign(color_menu, GTK_ALIGN_START);
         gtk_box_pack_start(GTK_BOX(bar), color_menu, FALSE, FALSE, 0);
     }
-    gtk_box_pack_start(GTK_BOX(bar), make_length_fields(app), TRUE, TRUE, 0);
-    return bar;
+    gtk_box_pack_start(GTK_BOX(toolbar), bar, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(toolbar), make_length_fields(app), TRUE, TRUE, 0);
+    g_signal_connect(toolbar, "size-allocate", G_CALLBACK(on_toolbar_allocated), app);
+    return toolbar;
 }
 
 static void show_title(App *app, const char *path)
@@ -1388,12 +1490,15 @@ static void close_linkage(App *app)
         gtk_widget_remove_tick_callback(app->area, app->tick_id);
     if (app->scrollbar_idle)
         g_source_remove(app->scrollbar_idle);
-    app->tick_id = app->scrollbar_idle = 0;
+    if (app->wrap_idle)
+        g_source_remove(app->wrap_idle);
+    app->tick_id = app->scrollbar_idle = app->wrap_idle = 0;
     /* The toolbar first: a field that has the focus looks to the linkage as
        it loses it. */
     if (app->toolbar)
         gtk_widget_destroy(app->toolbar);
-    app->toolbar = app->run_button = app->fields_row = app->fields_scroller = NULL;
+    app->toolbar = app->buttons = app->run_button = NULL;
+    app->fields_row = app->fields_scroller = NULL;
     if (app->fields)
         g_array_free(app->fields, TRUE);
     app->fields = NULL;
@@ -1480,11 +1585,17 @@ static gboolean open_linkage(App *app, const char *path, GError **error)
 
     if (app->kinematics) {
         measure_panel(app);
-        app->motor = motor_new(app->kinematics, RUN_SPEED);
+        app->motor = motor_new(app->kinematics, app->speed * G_PI / 180);
         app->toolbar = make_toolbar(app);
         gtk_box_pack_start(GTK_BOX(app->content), app->toolbar, FALSE, FALSE, 0);
         gtk_box_reorder_child(GTK_BOX(app->content), app->toolbar, 1); /* under the menu bar */
         gtk_widget_show_all(app->toolbar);
+        /* Wrapped from the start if it will be: across the window as it is,
+           or as it is about to open. */
+        int width = gtk_widget_get_allocated_width(app->content);
+        if (width <= 1)
+            gtk_window_get_default_size(GTK_WINDOW(app->window), &width, NULL);
+        arrange_toolbar(app, width);
     }
     show_title(app, path);
     gtk_widget_grab_focus(app->area);
@@ -1717,7 +1828,7 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    App app = {0};
+    App app = {.speed = DEFAULT_SPEED};
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_default_size(GTK_WINDOW(app.window), 900, 640);
     app.content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);

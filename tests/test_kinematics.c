@@ -1814,6 +1814,34 @@ static void test_motor_carries_on_after_interruption(void)
     linkage_free(linkage);
 }
 
+static void test_motor_changes_speed_during_a_run(void)
+{
+    Linkage *linkage = load(CRANK_ROCKER_FIXTURE);
+    Kinematics *kinematics = drive(linkage);
+    Motor *motor = motor_new(kinematics, 1);
+    double start = kinematics_crank_angle(kinematics);
+
+    motor_start(motor);
+    for (int i = 0; i < 10; i++)
+        g_assert_true(motor_advance(motor, FRAME));
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), start + 0.2, 1e-9);
+
+    /* Eight times as fast from the next frame on, the same way round. */
+    motor_set_speed(motor, 8);
+    for (int i = 0; i < 10; i++)
+        g_assert_true(motor_advance(motor, FRAME));
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), start + 1.8, 1e-9);
+
+    /* And for the runs after it. */
+    motor_start(motor);
+    g_assert_true(motor_advance(motor, FRAME));
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), start + 1.96, 1e-9);
+
+    motor_free(motor);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
 static void test_motor_gives_up_on_rigid_linkage(void)
 {
     Linkage *linkage = load_text(BRACED);
@@ -1884,6 +1912,7 @@ int main(int argc, char **argv)
     g_test_add_func("/motor/runs-from-limit-to-limit", test_motor_runs_from_limit_to_limit);
     g_test_add_func("/motor/turns-back-when-started-at-limit", test_motor_turns_back_when_started_at_limit);
     g_test_add_func("/motor/carries-on-after-interruption", test_motor_carries_on_after_interruption);
+    g_test_add_func("/motor/changes-speed-during-a-run", test_motor_changes_speed_during_a_run);
     g_test_add_func("/motor/gives-up-on-rigid-linkage", test_motor_gives_up_on_rigid_linkage);
     g_test_add_func("/motor/keeps-turning-a-full-crank", test_motor_keeps_turning_a_full_crank);
     return g_test_run();
