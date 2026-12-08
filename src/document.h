@@ -1,0 +1,51 @@
+#pragma once
+
+#include "kinematics.h"
+#include "trace.h"
+
+/*
+ * A linkage file as the viewer saves one: the linkage in the pose it is in,
+ * and the points traced on it with the paths they have drawn.
+ *
+ * The paths are in the file for other programs to draw. They are not read
+ * back. What is read is the crank angles they cover, and the paths are drawn
+ * again from those by moving the linkage, which also brings back how the
+ * link lay at each angle, so that a point can still be moved along it.
+ */
+
+/* A traced point as a file keeps it. */
+typedef struct {
+    double along; /* how far along its link it sits, as given to trace_new */
+    char *color;  /* the viewer's name for its colour */
+    GArray *path; /* Point; NULL in what a file gave */
+} SavedPoint;
+
+/* The points traced on one link, which have all been through the same crank
+   angles. The angles are in radians, and only how far each is from `crank`
+   matters: a file counts them from wherever it likes. */
+typedef struct {
+    GArray *points;                   /* SavedPoint */
+    double crank;                     /* where the crank is in the file's pose */
+    double drawn_low, drawn_high;     /* the angles the paths cover */
+    double visited_low, visited_high; /* the angles the crank has visited */
+} SavedTraces;
+
+/* What `count` traces hold, with a colour name for each. `crank_angle` is
+   where the crank is now. */
+SavedTraces *saved_traces_new(Trace *const *traces, const char *const *colors, guint count,
+                              double crank_angle);
+void saved_traces_free(SavedTraces *saved);
+
+/* Makes traces like the saved ones. There must be as many as were saved,
+   just made at the pose the linkage is in, and the watcher of `kinematics`
+   must record every pose in each of them. */
+void saved_traces_restore(const SavedTraces *saved, Trace *const *traces, Kinematics *kinematics);
+
+/* Reads a linkage file, and sets `traces` to what it has of them: NULL when
+   it has none, as with a file that was written by hand. */
+Linkage *document_load(const char *path, SavedTraces **traces, GError **error);
+
+/* Writes a linkage file, in place of any that is there. `traces` may be
+   NULL. */
+gboolean document_save(const char *path, const Linkage *linkage, const SavedTraces *traces,
+                       GError **error);

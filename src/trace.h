@@ -46,6 +46,19 @@ void trace_clear(Trace *trace, double crank_angle);
    them, returns FALSE, and the path grows from where the crank is. */
 gboolean trace_restart(Trace *trace, double crank_angle, double *low, double *high);
 
+/* The crank angles a trace keeps, for setting it down in a file. */
+typedef struct {
+    double low, high;                 /* the ones its path covers */
+    double visited_low, visited_high; /* the ones visited */
+} TraceAngles;
+
+TraceAngles trace_angles(const Trace *trace);
+
+/* Takes these to be the crank angles visited, as when a trace is brought
+   back from a file: its path is drawn first, by moving the linkage and
+   calling trace_record, and then it is told what else had been visited. */
+void trace_set_visited(Trace *trace, double low, double high);
+
 /* Where the traced point is now. */
 Point trace_point(const Trace *trace);
 

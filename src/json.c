@@ -1,5 +1,6 @@
 #include "json.h"
 
+#include <math.h>
 #include <string.h>
 
 #define MAX_DEPTH 64
@@ -33,7 +34,7 @@ static void skip_whitespace(Parser *ps)
         ps->p++;
 }
 
-static JsonValue *new_value(JsonType type)
+JsonValue *json_new(JsonType type)
 {
     JsonValue *value = g_new0(JsonValue, 1);
     value->type = type;
@@ -187,7 +188,7 @@ static JsonValue *parse_number(Parser *ps, GError **error)
     }
 
     char *text = g_strndup(first, (gsize)(ps->p - first));
-    JsonValue *value = new_value(JSON_NUMBER);
+    JsonValue *value = json_new(JSON_NUMBER);
     value->number = g_ascii_strtod(text, NULL);
     g_free(text);
     return value;
@@ -195,7 +196,7 @@ static JsonValue *parse_number(Parser *ps, GError **error)
 
 static JsonValue *parse_array(Parser *ps, GError **error)
 {
-    JsonValue *array = new_value(JSON_ARRAY);
+    JsonValue *array = json_new(JSON_ARRAY);
     ps->p++;
     skip_whitespace(ps);
     if (*ps->p == ']') {
@@ -224,7 +225,7 @@ static JsonValue *parse_array(Parser *ps, GError **error)
 
 static JsonValue *parse_object(Parser *ps, GError **error)
 {
-    JsonValue *object = new_value(JSON_OBJECT);
+    JsonValue *object = json_new(JSON_OBJECT);
     ps->p++;
     skip_whitespace(ps);
     if (*ps->p == '}') {
@@ -278,7 +279,7 @@ static JsonValue *parse_literal(Parser *ps, GError **error)
         gsize length = strlen(literals[i].text);
         if (strncmp(ps->p, literals[i].text, length) == 0) {
             ps->p += length;
-            JsonValue *value = new_value(literals[i].type);
+            JsonValue *value = json_new(literals[i].type);
             value->boolean = literals[i].boolean;
             return value;
         }
@@ -303,7 +304,7 @@ static JsonValue *parse_value(Parser *ps, GError **error)
         value = parse_array(ps, error);
     } else if (*ps->p == '"') {
         char *string = parse_string(ps, error);
-        value = string ? new_value(JSON_STRING) : NULL;
+        value = string ? json_new(JSON_STRING) : NULL;
         if (value)
             value->string = string;
     } else if (*ps->p == '-' || g_ascii_isdigit(*ps->p)) {
@@ -335,6 +336,143 @@ JsonValue *json_parse(const char *text, GError **error)
         return NULL;
     }
     return value;
+}
+
+JsonValue *json_parse_file(const char *path, GError **error)
+{
+    char *text;
+    gsize length;
+
+    if (!g_file_get_contents(path, &text, &length, error))
+        return NULL;
+    if (strlen(text) != length) {
+        g_set_error(error, g_quark_from_static_string("json"), 0,
+                    "%s: file contains a NUL byte", path);
+        g_free(text);
+        return NULL;
+    }
+
+    JsonValue *root = json_parse(text, error);
+    g_free(text);
+    if (!root)
+        g_prefix_error(error, "%s: ", path);
+    return root;
+}
+
+JsonValue *json_new_number(double number)
+{
+    JsonValue *value = json_new(JSON_NUMBER);
+    value->number = number;
+    return value;
+}
+
+JsonValue *json_new_string(const char *string)
+{
+    JsonValue *value = json_new(JSON_STRING);
+    value->string = g_strdup(string);
+    return value;
+}
+
+JsonValue *json_append(JsonValue *array, JsonValue *item)
+{
+    g_ptr_array_add(array->items, item);
+    return item;
+}
+
+JsonValue *json_set(JsonValue *object, const char *key, JsonValue *item)
+{
+    g_ptr_array_add(object->keys, g_strdup(key));
+    g_ptr_array_add(object->items, item);
+    return item;
+}
+
+static void write_string(GString *out, const char *string)
+{
+    g_string_append_c(out, '"');
+    for (const char *c = string; *c; c++) {
+        if (*c == '"' || *c == '\\')
+            g_string_append_printf(out, "\\%c", *c);
+        else if ((unsigned char)*c < 0x20)
+            g_string_append_printf(out, "\\u%04x", (unsigned)*c);
+        else
+            g_string_append_c(out, *c);
+    }
+    g_string_append_c(out, '"');
+}
+
+/* With the fewest digits that give the same number when read back. */
+static void write_number(GString *out, double number)
+{
+    char text[G_ASCII_DTOSTR_BUF_SIZE];
+
+    if (!isfinite(number)) {
+        g_string_append(out, "null");
+        return;
+    }
+    for (int digits = 15; digits <= 17; digits++) {
+        char format[8];
+        g_snprintf(format, sizeof format, "%%.%dg", digits);
+        g_ascii_formatd(text, sizeof text, format, number);
+        if (g_ascii_strtod(text, NULL) == number)
+            break;
+    }
+    g_string_append(out, text);
+}
+
+static gboolean holds_containers(const JsonValue *value)
+{
+    for (guint i = 0; i < value->items->len; i++) {
+        JsonType type = ((const JsonValue *)g_ptr_array_index(value->items, i))->type;
+        if (type == JSON_ARRAY || type == JSON_OBJECT)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static void write_value(GString *out, const JsonValue *value, int depth)
+{
+    switch (value->type) {
+    case JSON_NULL:
+        g_string_append(out, "null");
+        return;
+    case JSON_BOOL:
+        g_string_append(out, value->boolean ? "true" : "false");
+        return;
+    case JSON_NUMBER:
+        write_number(out, value->number);
+        return;
+    case JSON_STRING:
+        write_string(out, value->string);
+        return;
+    case JSON_ARRAY:
+    case JSON_OBJECT:
+        break;
+    }
+
+    gboolean object = value->type == JSON_OBJECT, lines = holds_containers(value);
+    g_string_append_c(out, object ? '{' : '[');
+    for (guint i = 0; i < value->items->len; i++) {
+        if (i)
+            g_string_append(out, lines ? "," : ", ");
+        if (lines)
+            g_string_append_printf(out, "\n%*s", 2 * (depth + 1), "");
+        if (object) {
+            write_string(out, g_ptr_array_index(value->keys, i));
+            g_string_append(out, ": ");
+        }
+        write_value(out, g_ptr_array_index(value->items, i), depth + 1);
+    }
+    if (lines)
+        g_string_append_printf(out, "\n%*s", 2 * depth, "");
+    g_string_append_c(out, object ? '}' : ']');
+}
+
+char *json_write(const JsonValue *value)
+{
+    GString *out = g_string_new(NULL);
+    write_value(out, value, 0);
+    g_string_append_c(out, '\n');
+    return g_string_free(out, FALSE);
 }
 
 void json_free(JsonValue *value)

@@ -11,7 +11,13 @@
 typedef struct Kinematics Kinematics;
 
 /* Returns NULL and sets `error` when the linkage cannot be driven that way.
-   `linkage` must outlive the result, which moves its joints in place. */
+   `linkage` must outlive the result, which moves its joints in place.
+
+   A joint that the pose has on the line between the two that hold it is
+   taken to be on the side Linkage.turns gives, if it gives one. The side
+   every such joint is on is then set down in Linkage.turns, in place of
+   what was there, so that a file written from the linkage in any pose it
+   is moved to says which way it is put together. */
 Kinematics *kinematics_new(Linkage *linkage, GError **error);
 void kinematics_free(Kinematics *kinematics);
 

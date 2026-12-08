@@ -2,6 +2,7 @@
 #include <glib/gstdio.h>
 #include <math.h>
 
+#include "document.h"
 #include "kinematics.h"
 #include "motor.h"
 #include "trace.h"
@@ -1055,6 +1056,467 @@ static void test_trace_pair_is_redrawn_together(void)
     linkage_free(linkage);
 }
 
+static void test_json_writes_what_it_reads(void)
+{
+    const double numbers[] = {0, 65, -20.5, 0.1, 1.0 / 3, 50.99019513592785, 1e-300, 6.02e23, -1e-7};
+    const char *name = "a \"quoted\" back\\slash\ttab \303\251";
+    JsonValue *root = json_new(JSON_OBJECT);
+    JsonValue *list = json_set(root, "numbers", json_new(JSON_ARRAY));
+    for (guint i = 0; i < G_N_ELEMENTS(numbers); i++)
+        json_append(list, json_new_number(numbers[i]));
+    json_set(root, name, json_new_string(name));
+    JsonValue *nested = json_set(root, "nested", json_new(JSON_ARRAY));
+    json_append(json_append(nested, json_new(JSON_ARRAY)), json_new_number(1));
+    json_append(nested, json_new(JSON_OBJECT));
+    json_set(root, "empty", json_new(JSON_ARRAY));
+
+    char *text = json_write(root);
+    GError *error = NULL;
+    JsonValue *read = json_parse(text, &error);
+    g_assert_no_error(error);
+    const JsonValue *read_list = json_member(read, "numbers");
+    g_assert_cmpuint(read_list->items->len, ==, G_N_ELEMENTS(numbers));
+    for (guint i = 0; i < G_N_ELEMENTS(numbers); i++)
+        g_assert_cmpfloat(((JsonValue *)g_ptr_array_index(read_list->items, i))->number, ==,
+                          numbers[i]);
+    g_assert_cmpstr(json_member(read, name)->string, ==, name);
+    g_assert_cmpuint(json_member(read, "nested")->items->len, ==, 2);
+    g_assert_cmpuint(json_member(read, "empty")->items->len, ==, 0);
+    json_free(read);
+    json_free(root);
+    g_free(text);
+
+    /* Plain values share a line; arrays and objects get one each. A number
+       has no more digits than it needs. */
+    root = json_new(JSON_OBJECT);
+    JsonValue *joints = json_set(root, "joints", json_new(JSON_OBJECT));
+    JsonValue *position = json_set(joints, "A", json_new(JSON_ARRAY));
+    json_append(position, json_new_number(0.1));
+    json_append(position, json_new_number(-20));
+    json_append(json_set(root, "fixed", json_new(JSON_ARRAY)), json_new_string("A"));
+    json_append(json_set(root, "bad", json_new(JSON_ARRAY)), json_new_number(NAN));
+    text = json_write(root);
+    g_assert_cmpstr(text, ==,
+                    "{\n"
+                    "  \"joints\": {\n"
+                    "    \"A\": [0.1, -20]\n"
+                    "  },\n"
+                    "  \"fixed\": [\"A\"],\n"
+                    "  \"bad\": [null]\n"
+                    "}\n");
+    json_free(root);
+    g_free(text);
+}
+
+static char *temporary_path(void)
+{
+    GError *error = NULL;
+    char *path = NULL;
+    int fd = g_file_open_tmp("linkage-XXXXXX.json", &path, &error);
+    g_assert_no_error(error);
+    g_close(fd, NULL);
+    return path;
+}
+
+/* Saves a linkage and its traces, and reads the file back. */
+static Linkage *save_and_load(const Linkage *linkage, const SavedTraces *traces, SavedTraces **read)
+{
+    GError *error = NULL;
+    char *path = temporary_path();
+    g_assert_true(document_save(path, linkage, traces, &error));
+    g_assert_no_error(error);
+    Linkage *loaded = document_load(path, read, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(loaded);
+    g_unlink(path);
+    g_free(path);
+    return loaded;
+}
+
+/* How far a point is from the nearest part of a path. */
+static double distance_to_path(Point point, const Point *path, guint count)
+{
+    double nearest = hypot(point.x - path[0].x, point.y - path[0].y);
+    for (guint i = 0; i + 1 < count; i++) {
+        double dx = path[i + 1].x - path[i].x, dy = path[i + 1].y - path[i].y;
+        double along = 0;
+        if (dx != 0 || dy != 0)
+            along = CLAMP(((point.x - path[i].x) * dx + (point.y - path[i].y) * dy) /
+                              (dx * dx + dy * dy), 0, 1);
+        nearest = fmin(nearest, hypot(point.x - (path[i].x + along * dx),
+                                      point.y - (path[i].y + along * dy)));
+    }
+    return nearest;
+}
+
+/* Two paths that are the same curve, each sampled at its own crank angles
+   a quarter of a degree apart or less: no point of either is further than
+   `apart` from the other, and the ends are the same. */
+static void assert_same_curve(const Trace *trace, const Trace *other, double apart)
+{
+    guint count, other_count;
+    const Point *path = trace_path(trace, &count);
+    const Point *other_path = trace_path(other, &other_count);
+
+    /* A path that has closed may start anywhere on its curve. */
+    TraceAngles angles = trace_angles(trace);
+    if (angles.high - angles.low < 2 * G_PI) {
+        assert_point(path[0], other_path[0].x, other_path[0].y);
+        assert_point(path[count - 1], other_path[other_count - 1].x,
+                     other_path[other_count - 1].y);
+    }
+    for (guint i = 0; i < count; i++)
+        g_assert_cmpfloat(distance_to_path(path[i], other_path, other_count), <, apart);
+    for (guint i = 0; i < other_count; i++)
+        g_assert_cmpfloat(distance_to_path(other_path[i], path, count), <, apart);
+}
+
+static void assert_same_angles(const Trace *trace, double crank, const Trace *other,
+                               double other_crank)
+{
+    TraceAngles angles = trace_angles(trace), others = trace_angles(other);
+    g_assert_cmpfloat_with_epsilon(angles.low - crank, others.low - other_crank, 1e-9);
+    g_assert_cmpfloat_with_epsilon(angles.high - crank, others.high - other_crank, 1e-9);
+    g_assert_cmpfloat_with_epsilon(angles.visited_low - crank, others.visited_low - other_crank,
+                                   1e-9);
+    g_assert_cmpfloat_with_epsilon(angles.visited_high - crank, others.visited_high - other_crank,
+                                   1e-9);
+}
+
+/* A linkage with two traces on its coupler B-C, as the viewer has them. */
+typedef struct {
+    Linkage *linkage;
+    Kinematics *kinematics;
+    Trace *traces[2];
+} Traced;
+
+static Traced traced_new(Linkage *linkage)
+{
+    Traced traced = {linkage, drive(linkage), {NULL, NULL}};
+    for (guint i = 0; i < 2; i++)
+        traced.traces[i] = trace_new(linkage, B, C, i ? 1.0 / 3 : 0.5,
+                                     kinematics_crank_angle(traced.kinematics));
+    return traced;
+}
+
+static void traced_free(Traced *traced)
+{
+    trace_free(traced->traces[0]);
+    trace_free(traced->traces[1]);
+    kinematics_free(traced->kinematics);
+    linkage_free(traced->linkage);
+}
+
+/* Saves what is traced and opens the file as the viewer does. */
+static void traced_reopen(const Traced *traced, Traced *reopened)
+{
+    static const char *const colors[] = {"teal", "brown"};
+    SavedTraces *saved = saved_traces_new(traced->traces, colors, 2,
+                                          kinematics_crank_angle(traced->kinematics));
+    SavedTraces *read;
+    *reopened = traced_new(save_and_load(traced->linkage, saved, &read));
+
+    g_assert_nonnull(read);
+    g_assert_cmpuint(read->points->len, ==, 2);
+    for (guint i = 0; i < 2; i++) {
+        const SavedPoint *point = &g_array_index(read->points, SavedPoint, i);
+        g_assert_cmpstr(point->color, ==, colors[i]);
+        g_assert_cmpfloat(point->along, ==, trace_along(traced->traces[i]));
+    }
+    kinematics_watch(reopened->kinematics, record_both, reopened->traces);
+    saved_traces_restore(read, reopened->traces, reopened->kinematics);
+    saved_traces_free(read);
+    saved_traces_free(saved);
+}
+
+/* The same joints in the same places, or to the last bit when `epsilon` is 0. */
+static void assert_same_pose(const Linkage *linkage, const Linkage *other, double epsilon)
+{
+    g_assert_cmpuint(linkage->joints->len, ==, other->joints->len);
+    for (guint i = 0; i < linkage->joints->len; i++) {
+        g_assert_cmpstr(joint(linkage, i)->name, ==, joint(other, i)->name);
+        g_assert_true(joint(linkage, i)->fixed == joint(other, i)->fixed);
+        g_assert_cmpfloat(fabs(joint(linkage, i)->x - joint(other, i)->x), <=, epsilon);
+        g_assert_cmpfloat(fabs(joint(linkage, i)->y - joint(other, i)->y), <=, epsilon);
+    }
+}
+
+static void assert_reopened_like(Traced *traced, Traced *reopened, double apart)
+{
+    double crank = kinematics_crank_angle(traced->kinematics);
+    double reopened_crank = kinematics_crank_angle(reopened->kinematics);
+
+    /* The pose to the last bit, and the crank at its angle, less any turns
+       it had made. */
+    assert_same_pose(traced->linkage, reopened->linkage, 0);
+    g_assert_cmpfloat_with_epsilon(remainder(crank - reopened_crank, 2 * G_PI), 0, 1e-12);
+    g_assert_cmpfloat(fabs(reopened_crank), <=, G_PI);
+    for (guint i = 0; i < 2; i++) {
+        g_assert_cmpfloat(trace_along(reopened->traces[i]), ==, trace_along(traced->traces[i]));
+        assert_same_curve(traced->traces[i], reopened->traces[i], apart);
+        TraceAngles angles = trace_angles(traced->traces[i]);
+        if (angles.high - angles.low < 2 * G_PI)
+            assert_same_angles(traced->traces[i], crank, reopened->traces[i], reopened_crank);
+    }
+}
+
+static void test_document_brings_back_linkage_and_paths(void)
+{
+    const double degree = G_PI / 180;
+    Traced traced = traced_new(load(FOUR_BAR));
+    kinematics_watch(traced.kinematics, record_both, traced.traces);
+
+    /* Other lengths, a point moved, and paths over 50 degrees of crank that
+       the crank is in the middle of. */
+    g_assert_true(resize(traced.linkage, traced.kinematics, BC, 52));
+    g_assert_true(resize(traced.linkage, traced.kinematics, DA, 78.25));
+    for (guint i = 0; i < 2; i++) {
+        double low, high;
+        g_assert_true(redraw_trace(traced.traces[i], traced.kinematics, &low, &high));
+    }
+    kinematics_turn_crank(traced.kinematics, 20 * degree);
+    kinematics_turn_crank(traced.kinematics, -50 * degree);
+    kinematics_turn_crank(traced.kinematics, 17.3 * degree);
+    trace_move(traced.traces[1], 0.9);
+
+    Traced reopened;
+    traced_reopen(&traced, &reopened);
+    assert_reopened_like(&traced, &reopened, 1e-3);
+    g_assert_cmpstr(reopened.linkage->units, ==, "mm");
+    g_assert_cmpuint(reopened.linkage->links->len, ==, traced.linkage->links->len);
+    for (guint i = 0; i < traced.linkage->links->len; i++) {
+        const Link *link = &g_array_index(traced.linkage->links, Link, i);
+        const Link *other = &g_array_index(reopened.linkage->links, Link, i);
+        g_assert_true(link->a == other->a && link->b == other->b);
+        g_assert_cmpfloat_with_epsilon(kinematics_length(reopened.kinematics, i),
+                                       kinematics_length(traced.kinematics, i), 1e-9);
+    }
+    g_assert_true(reopened.linkage->has_driver);
+    g_assert_true(reopened.linkage->driver.a == A && reopened.linkage->driver.b == B);
+
+    /* Both go on the same from there: old ground stays old, the paths grow
+       alike over new ground, and a moved point redraws the same path. */
+    guint before, after;
+    trace_path(reopened.traces[0], &before);
+    for (guint i = 0; i < 2; i++) {
+        Traced *each = i ? &reopened : &traced;
+        kinematics_turn_crank(each->kinematics, -10 * degree);
+        kinematics_turn_crank(each->kinematics, 25 * degree);
+    }
+    trace_path(reopened.traces[0], &after);
+    g_assert_cmpuint(after, ==, before);
+    for (guint i = 0; i < 2; i++) {
+        Traced *each = i ? &reopened : &traced;
+        kinematics_turn_crank(each->kinematics, 30 * degree);
+        trace_move(each->traces[0], 0.2);
+    }
+    assert_same_pose(traced.linkage, reopened.linkage, 1e-9);
+    for (guint i = 0; i < 2; i++)
+        assert_same_curve(traced.traces[i], reopened.traces[i], 1e-3);
+
+    /* Saved again as opened, a file says the same. */
+    Traced again;
+    traced_reopen(&reopened, &again);
+    assert_reopened_like(&reopened, &again, 1e-3);
+
+    traced_free(&again);
+    traced_free(&reopened);
+    traced_free(&traced);
+}
+
+static void test_document_keeps_what_was_visited_out_of_reach(void)
+{
+    const double degree = G_PI / 180;
+    Traced traced = traced_new(load(FOUR_BAR));
+    kinematics_watch(traced.kinematics, record_both, traced.traces);
+    double start = kinematics_crank_angle(traced.kinematics), low, high;
+
+    /* A coupler too short for the crank to stay among the angles visited:
+       the paths are of the little ground covered since. */
+    kinematics_turn_crank(traced.kinematics, 20 * degree);
+    kinematics_turn_crank(traced.kinematics, -20 * degree);
+    g_assert_true(resize(traced.linkage, traced.kinematics, BC, 30));
+    for (guint i = 0; i < 2; i++)
+        g_assert_false(trace_restart(traced.traces[i], kinematics_crank_angle(traced.kinematics),
+                                     &low, &high));
+    kinematics_turn_crank(traced.kinematics, -3 * degree);
+    kinematics_turn_crank(traced.kinematics, 1 * degree);
+
+    Traced reopened;
+    traced_reopen(&traced, &reopened);
+    assert_reopened_like(&traced, &reopened, 1e-3);
+    guint count;
+    trace_path(reopened.traces[0], &count);
+    g_assert_cmpuint(count, >=, 12);
+    g_assert_cmpuint(count, <=, 14);
+
+    /* The coupler as it was: what was visited before comes back. */
+    g_assert_true(resize(reopened.linkage, reopened.kinematics, BC, sqrt(2600)));
+    double crank = kinematics_crank_angle(reopened.kinematics);
+    for (guint i = 0; i < 2; i++)
+        g_assert_true(trace_restart(reopened.traces[i], crank, &low, &high));
+    g_assert_cmpfloat_with_epsilon(high - crank, start + 20 * degree - crank, 1e-9);
+    g_assert_cmpfloat(crank, <, start - 3 * degree);
+
+    traced_free(&reopened);
+    traced_free(&traced);
+}
+
+/* A linkage saved with its crank against a limit has a joint on the line
+   between the two that hold it. The file has to say which side it bends to. */
+static void test_document_keeps_side_at_a_limit(void)
+{
+    const double degree = G_PI / 180;
+    /* The fixture, and the same with C below the line from B to D. */
+    const char *below =
+        "{\"joints\": {\"A\": [0, 0], \"B\": [15, 20], \"C\": [49.34, -13.71], \"D\": [80, 0]},"
+        " \"fixed\": [\"A\", \"D\"],"
+        " \"links\": [[\"A\", \"B\"], [\"B\", \"C\"], [\"C\", \"D\"], [\"D\", \"A\"]],"
+        " \"driver\": [\"A\", \"B\"]}";
+
+    for (int file = 0; file < 2; file++) {
+        for (int direction = -1; direction <= 1; direction += 2) {
+            Traced traced = traced_new(file ? load_text(below) : load(FOUR_BAR));
+            kinematics_watch(traced.kinematics, record_both, traced.traces);
+            double side_before = side(traced.linkage, B, D, C);
+
+            kinematics_turn_crank(traced.kinematics, direction * 2 * G_PI);
+            g_assert_cmpfloat_with_epsilon(distance(traced.linkage, B, D),
+                                           distance(traced.linkage, B, C) +
+                                               distance(traced.linkage, C, D), 1e-6);
+
+            /* Against a limit the coupler swings fast, and a quarter of a
+               degree of crank is a long step along the path. */
+            Traced reopened;
+            traced_reopen(&traced, &reopened);
+            assert_reopened_like(&traced, &reopened, 0.05);
+            for (guint i = 0; i < 2; i++) {
+                Traced *each = i ? &reopened : &traced;
+                kinematics_turn_crank(each->kinematics, -direction * 40 * degree);
+            }
+            assert_same_pose(traced.linkage, reopened.linkage, 1e-6);
+            g_assert_cmpfloat(side(reopened.linkage, B, D, C) * side_before, >, 0);
+            g_assert_cmpfloat(fabs(side(reopened.linkage, B, D, C)), >, 100);
+
+            traced_free(&reopened);
+            traced_free(&traced);
+        }
+    }
+
+    /* Where the joint is clear of the line, the pose says, whatever the
+       file does. */
+    char *text = g_strdup(below);
+    text[strlen(text) - 1] = 0;
+    char *contrary = g_strconcat(text, ", \"counterclockwise\": [[\"B\", \"D\", \"C\"]]}", NULL);
+    Linkage *linkage = load_text(contrary);
+    g_assert_cmpuint(linkage->turns->len, ==, 1);
+    Kinematics *kinematics = drive(linkage);
+    kinematics_turn_crank(kinematics, 10 * degree);
+    g_assert_cmpfloat(side(linkage, B, D, C), <, -100);
+    /* And the side it is on is what a file gets. */
+    const Turn *turn = &g_array_index(linkage->turns, Turn, 0);
+    g_assert_cmpuint(linkage->turns->len, ==, 1);
+    g_assert_true(turn->c == C && side(linkage, turn->a, turn->b, C) > 0);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+    g_free(contrary);
+    g_free(text);
+}
+
+static void test_document_closed_path_and_no_traces(void)
+{
+    /* A crank that has gone round, more than once. */
+    Traced traced = traced_new(load_text(CRANK_ROCKER));
+    kinematics_watch(traced.kinematics, record_both, traced.traces);
+    kinematics_turn_crank(traced.kinematics, 5.3 * G_PI);
+
+    Traced reopened;
+    traced_reopen(&traced, &reopened);
+    assert_reopened_like(&traced, &reopened, 1e-3);
+    guint count, again;
+    const Point *path = trace_path(reopened.traces[0], &count);
+    g_assert_cmpuint(count, >=, 1440);
+    g_assert_cmpuint(count, <=, 1442);
+    g_assert_cmpfloat(hypot(path[0].x - path[count - 1].x, path[0].y - path[count - 1].y), <, 0.1);
+    kinematics_turn_crank(reopened.kinematics, 3 * G_PI);
+    trace_path(reopened.traces[0], &again);
+    g_assert_cmpuint(again, ==, count);
+    traced_free(&reopened);
+    traced_free(&traced);
+
+    /* A linkage that cannot be driven has nothing traced, and a file
+       written by hand says nothing of traces. */
+    Linkage *linkage = load_text(NO_DRIVER);
+    SavedTraces *read;
+    Linkage *loaded = save_and_load(linkage, NULL, &read);
+    g_assert_null(read);
+    assert_same_pose(linkage, loaded, 0);
+    g_assert_false(loaded->has_driver);
+    g_assert_cmpuint(loaded->turns->len, ==, 0);
+    linkage_free(loaded);
+    linkage_free(linkage);
+
+    GError *error = NULL;
+    loaded = document_load(FOUR_BAR, &read, &error);
+    g_assert_no_error(error);
+    g_assert_null(read);
+    linkage_free(loaded);
+}
+
+static void test_document_rejects_bad_traces(void)
+{
+    static const char *const bad[] = {
+        "[]",
+        "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0, 20]}",
+        "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0, 20], \"points\": []}",
+        "{\"drawn\": [0, 20], \"visited\": [0, 20], \"points\": [{\"along\": 0.5, \"color\": \"red\"}]}",
+        "{\"crank\": 30, \"drawn\": [0, 20], \"visited\": [0, 20],"
+        " \"points\": [{\"along\": 0.5, \"color\": \"red\"}]}",
+        "{\"crank\": 10, \"drawn\": [20, 0], \"visited\": [0, 20],"
+        " \"points\": [{\"along\": 0.5, \"color\": \"red\"}]}",
+        "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0],"
+        " \"points\": [{\"along\": 0.5, \"color\": \"red\"}]}",
+        "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0, 20],"
+        " \"points\": [{\"along\": 1.5, \"color\": \"red\"}]}",
+        "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0, 20], \"points\": [{\"along\": 0.5}]}",
+        "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0, 20], \"points\": [7]}",
+    };
+    char *path = temporary_path();
+
+    for (guint i = 0; i <= G_N_ELEMENTS(bad); i++) {
+        /* The last time round, traces that will do. */
+        gboolean good = i == G_N_ELEMENTS(bad);
+        char *text = g_strdup_printf(
+            "{\"joints\": {\"A\": [0, 0], \"B\": [15, 20]}, \"traces\": %s}",
+            good ? "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [-5, 20],"
+                   " \"points\": [{\"along\": 0.5, \"color\": \"red\"}]}"
+                 : bad[i]);
+        GError *error = NULL;
+        SavedTraces *read = NULL;
+        g_assert_true(g_file_set_contents(path, text, -1, NULL));
+        Linkage *linkage = document_load(path, &read, &error);
+        if (good) {
+            g_assert_no_error(error);
+            g_assert_nonnull(read);
+            g_assert_cmpfloat_with_epsilon(read->drawn_high - read->crank, 10 * G_PI / 180, 1e-12);
+            g_assert_cmpfloat_with_epsilon(read->visited_low - read->crank, -15 * G_PI / 180,
+                                           1e-12);
+            g_assert_null(g_array_index(read->points, SavedPoint, 0).path);
+        } else {
+            g_assert_null(linkage);
+            g_assert_null(read);
+            g_assert_nonnull(error);
+            g_assert_true(g_str_has_prefix(error->message, path));
+            g_clear_error(&error);
+        }
+        saved_traces_free(read);
+        linkage_free(linkage);
+        g_free(text);
+    }
+    g_unlink(path);
+    g_free(path);
+}
+
 #define FRAME 0.02 /* seconds */
 
 /* Runs the motor a frame at a time until the run ends, and returns how many
@@ -1191,6 +1653,14 @@ int main(int argc, char **argv)
                     test_trace_clear_forgets_what_was_visited);
     g_test_add_func("/trace/snaps-to-ends", test_trace_snaps_to_ends);
     g_test_add_func("/trace/pair-is-redrawn-together", test_trace_pair_is_redrawn_together);
+    g_test_add_func("/document/json-writes-what-it-reads", test_json_writes_what_it_reads);
+    g_test_add_func("/document/brings-back-linkage-and-paths",
+                    test_document_brings_back_linkage_and_paths);
+    g_test_add_func("/document/keeps-what-was-visited-out-of-reach",
+                    test_document_keeps_what_was_visited_out_of_reach);
+    g_test_add_func("/document/keeps-side-at-a-limit", test_document_keeps_side_at_a_limit);
+    g_test_add_func("/document/closed-path-and-no-traces", test_document_closed_path_and_no_traces);
+    g_test_add_func("/document/rejects-bad-traces", test_document_rejects_bad_traces);
     g_test_add_func("/motor/runs-from-limit-to-limit", test_motor_runs_from_limit_to_limit);
     g_test_add_func("/motor/turns-back-when-started-at-limit", test_motor_turns_back_when_started_at_limit);
     g_test_add_func("/motor/carries-on-after-interruption", test_motor_carries_on_after_interruption);

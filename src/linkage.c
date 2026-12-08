@@ -3,8 +3,6 @@
 #include <math.h>
 #include <string.h>
 
-#include "json.h"
-
 static void set_error(GError **error, const char *format, ...) G_GNUC_PRINTF(2, 3);
 
 static void set_error(GError **error, const char *format, ...)
@@ -121,30 +119,37 @@ static gboolean read_driver(Linkage *linkage, const JsonValue *driver, GError **
     return TRUE;
 }
 
-Linkage *linkage_load(const char *path, GError **error)
+static gboolean read_turns(Linkage *linkage, const JsonValue *turns, GError **error)
 {
-    char *text;
-    gsize length;
-
-    if (!g_file_get_contents(path, &text, &length, error))
-        return NULL;
-    if (strlen(text) != length) {
-        set_error(error, "%s: file contains a NUL byte", path);
-        g_free(text);
-        return NULL;
+    if (!turns)
+        return TRUE;
+    if (turns->type != JSON_ARRAY) {
+        set_error(error, "\"counterclockwise\" must be an array of [joint, joint, joint] triples");
+        return FALSE;
     }
+    for (guint i = 0; i < turns->items->len; i++) {
+        const JsonValue *triple = g_ptr_array_index(turns->items, i);
+        Turn turn;
 
-    JsonValue *root = json_parse(text, error);
-    g_free(text);
-    if (!root) {
-        g_prefix_error(error, "%s: ", path);
-        return NULL;
+        if (triple->type != JSON_ARRAY || triple->items->len != 3 ||
+            !find_joint(linkage, g_ptr_array_index(triple->items, 0), &turn.a) ||
+            !find_joint(linkage, g_ptr_array_index(triple->items, 1), &turn.b) ||
+            !find_joint(linkage, g_ptr_array_index(triple->items, 2), &turn.c)) {
+            set_error(error, "\"counterclockwise\" entry %u must be three joint names", i + 1);
+            return FALSE;
+        }
+        g_array_append_val(linkage->turns, turn);
     }
+    return TRUE;
+}
 
+Linkage *linkage_from_json(const JsonValue *root, GError **error)
+{
     Linkage *linkage = g_new0(Linkage, 1);
     linkage->joints = g_array_new(FALSE, FALSE, sizeof(Joint));
     g_array_set_clear_func(linkage->joints, clear_joint);
     linkage->links = g_array_new(FALSE, FALSE, sizeof(Link));
+    linkage->turns = g_array_new(FALSE, FALSE, sizeof(Turn));
 
     const JsonValue *units = json_member(root, "units");
     gboolean ok = TRUE;
@@ -158,17 +163,73 @@ Linkage *linkage_load(const char *path, GError **error)
     ok = ok && read_joints(linkage, json_member(root, "joints"), error) &&
          read_fixed(linkage, json_member(root, "fixed"), error) &&
          read_links(linkage, json_member(root, "links"), error) &&
-         read_driver(linkage, json_member(root, "driver"), error);
+         read_driver(linkage, json_member(root, "driver"), error) &&
+         read_turns(linkage, json_member(root, "counterclockwise"), error);
 
     if (ok) {
         linkage->units = units ? g_strdup(units->string) : NULL;
     } else {
-        g_prefix_error(error, "%s: ", path);
         linkage_free(linkage);
         linkage = NULL;
     }
+    return linkage;
+}
+
+Linkage *linkage_load(const char *path, GError **error)
+{
+    JsonValue *root = json_parse_file(path, error);
+    if (!root)
+        return NULL;
+
+    Linkage *linkage = linkage_from_json(root, error);
+    if (!linkage)
+        g_prefix_error(error, "%s: ", path);
     json_free(root);
     return linkage;
+}
+
+static JsonValue *joint_names(const Linkage *linkage, const guint *joints, guint count)
+{
+    JsonValue *names = json_new(JSON_ARRAY);
+    for (guint i = 0; i < count; i++)
+        json_append(names, json_new_string(g_array_index(linkage->joints, Joint, joints[i]).name));
+    return names;
+}
+
+JsonValue *linkage_to_json(const Linkage *linkage)
+{
+    JsonValue *root = json_new(JSON_OBJECT);
+    if (linkage->units)
+        json_set(root, "units", json_new_string(linkage->units));
+
+    JsonValue *joints = json_set(root, "joints", json_new(JSON_OBJECT));
+    JsonValue *fixed = json_set(root, "fixed", json_new(JSON_ARRAY));
+    for (guint i = 0; i < linkage->joints->len; i++) {
+        const Joint *joint = &g_array_index(linkage->joints, Joint, i);
+        JsonValue *position = json_set(joints, joint->name, json_new(JSON_ARRAY));
+        json_append(position, json_new_number(joint->x));
+        json_append(position, json_new_number(joint->y));
+        if (joint->fixed)
+            json_append(fixed, json_new_string(joint->name));
+    }
+
+    JsonValue *links = json_set(root, "links", json_new(JSON_ARRAY));
+    for (guint i = 0; i < linkage->links->len; i++) {
+        const Link *link = &g_array_index(linkage->links, Link, i);
+        json_append(links, joint_names(linkage, (guint[]){link->a, link->b}, 2));
+    }
+    if (linkage->has_driver)
+        json_set(root, "driver",
+                 joint_names(linkage, (guint[]){linkage->driver.a, linkage->driver.b}, 2));
+
+    if (linkage->turns->len) {
+        JsonValue *turns = json_set(root, "counterclockwise", json_new(JSON_ARRAY));
+        for (guint i = 0; i < linkage->turns->len; i++) {
+            const Turn *turn = &g_array_index(linkage->turns, Turn, i);
+            json_append(turns, joint_names(linkage, (guint[]){turn->a, turn->b, turn->c}, 3));
+        }
+    }
+    return root;
 }
 
 void linkage_free(Linkage *linkage)
@@ -178,6 +239,7 @@ void linkage_free(Linkage *linkage)
     g_free(linkage->units);
     g_array_free(linkage->joints, TRUE);
     g_array_free(linkage->links, TRUE);
+    g_array_free(linkage->turns, TRUE);
     g_free(linkage);
 }
 

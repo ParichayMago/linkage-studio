@@ -2,6 +2,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "document.h"
 #include "kinematics.h"
 #include "linkage.h"
 #include "motor.h"
@@ -92,6 +93,14 @@ typedef struct {
 } LengthField;
 
 typedef struct {
+    GtkWidget *window;
+    GtkWidget *content; /* the box that holds the menu bar, the toolbar and the drawing */
+    GtkWidget *toolbar; /* NULL when the linkage cannot be driven */
+    /* The file that Save writes to. NULL until the linkage has been saved
+       when it is the fixture shown for want of a file to open, which is
+       somewhere to start from and not the user's to write over. */
+    char *path;
+
     Linkage *linkage;
     Kinematics *kinematics; /* NULL when the linkage cannot be driven */
     Trace *traces[TRACE_COUNT]; /* all NULL when there is no coupler to trace */
@@ -1287,6 +1296,328 @@ static char *make_caption(const App *app, const GError *undriven)
     return g_string_free(caption, FALSE);
 }
 
+/* The buttons and fields that work the linkage, which has to be one that
+   can be driven. */
+static GtkWidget *make_toolbar(App *app)
+{
+    GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
+    gtk_container_set_border_width(GTK_CONTAINER(bar), 6);
+
+    app->run_button = gtk_toggle_button_new_with_mnemonic("_Run crank");
+    gtk_widget_set_tooltip_text(app->run_button, "Turn the crank until it reaches a limit; "
+                                                 "the next run goes back the other way");
+    g_signal_connect(app->run_button, "toggled", G_CALLBACK(on_run_toggled), app);
+    gtk_widget_set_valign(app->run_button, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(bar), app->run_button, FALSE, FALSE, 0);
+    if (has_traces(app)) {
+        GtkWidget *clear_button = gtk_button_new_with_mnemonic("_Clear paths");
+        gtk_widget_set_tooltip_text(clear_button, "Forget the curves drawn so far; "
+                                                  "they start again from where the crank is now");
+        g_signal_connect(clear_button, "clicked", G_CALLBACK(on_clear_paths), app);
+        gtk_widget_set_valign(clear_button, GTK_ALIGN_START);
+        gtk_box_pack_start(GTK_BOX(bar), clear_button, FALSE, FALSE, 0);
+        GtkWidget *color_menus = make_color_menus(app);
+        gtk_widget_set_valign(color_menus, GTK_ALIGN_START);
+        gtk_box_pack_start(GTK_BOX(bar), color_menus, FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(bar), make_length_fields(app), TRUE, TRUE, 0);
+    return bar;
+}
+
+static void show_title(App *app, const char *path)
+{
+    char *name = g_path_get_basename(path);
+    char *title = g_strdup_printf("%s — linkage", name);
+    gtk_window_set_title(GTK_WINDOW(app->window), title);
+    g_free(title);
+    g_free(name);
+}
+
+/* Lets go of the linkage on show and of everything made for it. */
+static void close_linkage(App *app)
+{
+    if (app->tick_id)
+        gtk_widget_remove_tick_callback(app->area, app->tick_id);
+    if (app->scrollbar_idle)
+        g_source_remove(app->scrollbar_idle);
+    app->tick_id = app->scrollbar_idle = 0;
+    /* The toolbar first: a field that has the focus looks to the linkage as
+       it loses it. */
+    if (app->toolbar)
+        gtk_widget_destroy(app->toolbar);
+    app->toolbar = app->run_button = app->fields_row = app->fields_scroller = NULL;
+    if (app->fields)
+        g_array_free(app->fields, TRUE);
+    app->fields = NULL;
+    g_clear_pointer(&app->caption, g_free);
+    g_clear_pointer(&app->problem, g_free);
+    g_clear_pointer(&app->motor, motor_free);
+    for (guint t = 0; t < TRACE_COUNT; t++)
+        g_clear_pointer(&app->traces[t], trace_free);
+    g_clear_pointer(&app->kinematics, kinematics_free);
+    g_clear_pointer(&app->linkage, linkage_free);
+    app->drag = DRAG_NONE;
+}
+
+/* The colour in the palette with this name, whatever its case. */
+static gboolean find_color(const char *name, guint *color)
+{
+    for (guint c = 0; c < PALETTE_COUNT; c++) {
+        if (g_ascii_strcasecmp(name, PALETTE[c].name) == 0) {
+            *color = c;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Finds the colours of the traced points a file holds, which have to be
+   points this viewer can show: as many as it traces, each in a colour of
+   its own from the palette. */
+static gboolean read_colors(const SavedTraces *saved, guint *colors, GError **error)
+{
+    GQuark domain = g_quark_from_static_string("linkage-view");
+
+    if (saved->points->len != TRACE_COUNT) {
+        g_set_error(error, domain, 0, "the file has %u traced points, and this viewer traces %u",
+                    saved->points->len, (guint)TRACE_COUNT);
+        return FALSE;
+    }
+    for (guint t = 0; t < TRACE_COUNT; t++) {
+        const char *name = g_array_index(saved->points, SavedPoint, t).color;
+        if (!find_color(name, &colors[t])) {
+            GString *known = g_string_new(NULL);
+            for (guint c = 0; c < PALETTE_COUNT; c++) {
+                char *lower = g_ascii_strdown(PALETTE[c].name, -1);
+                append_listed(known, c, PALETTE_COUNT, lower);
+                g_free(lower);
+            }
+            g_set_error(error, domain, 0,
+                        "traced point %u has the colour \"%s\", which is not one of %s", t + 1,
+                        name, known->str);
+            g_string_free(known, TRUE);
+            return FALSE;
+        }
+        for (guint other = 0; other < t; other++) {
+            if (colors[other] == colors[t]) {
+                g_set_error(error, domain, 0,
+                            "traced points %u and %u have the same colour, \"%s\"", other + 1,
+                            t + 1, name);
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+
+/* Shows the linkage in a file in place of the one on show, with the points
+   traced on it and their paths if the file has them. Changes nothing when
+   the file will not do. */
+static gboolean open_linkage(App *app, const char *path, GError **error)
+{
+    SavedTraces *saved;
+    guint colors[TRACE_COUNT];
+    Linkage *linkage = document_load(path, &saved, error);
+
+    if (!linkage)
+        return FALSE;
+    if (saved && !read_colors(saved, colors, error)) {
+        g_prefix_error(error, "%s: ", path);
+        saved_traces_free(saved);
+        linkage_free(linkage);
+        return FALSE;
+    }
+
+    GError *undriven = NULL;
+    close_linkage(app);
+    app->linkage = linkage;
+    app->kinematics = kinematics_new(linkage, &undriven);
+    app->bounds = app->kinematics ? kinematics_reach(app->kinematics) : linkage_bounds(linkage);
+    start_traces(app);
+    if (saved && has_traces(app)) {
+        saved_traces_restore(saved, app->traces, app->kinematics);
+        memcpy(app->colors, colors, sizeof colors);
+    }
+    saved_traces_free(saved);
+    app->caption = make_caption(app, undriven);
+    g_clear_error(&undriven);
+
+    if (app->kinematics) {
+        measure_panel(app);
+        app->motor = motor_new(app->kinematics, RUN_SPEED);
+        app->toolbar = make_toolbar(app);
+        gtk_box_pack_start(GTK_BOX(app->content), app->toolbar, FALSE, FALSE, 0);
+        gtk_box_reorder_child(GTK_BOX(app->content), app->toolbar, 1); /* under the menu bar */
+        gtk_widget_show_all(app->toolbar);
+    }
+    show_title(app, path);
+    gtk_widget_grab_focus(app->area);
+    gtk_widget_queue_draw(app->area);
+    return TRUE;
+}
+
+/* Tells the user what went wrong, and takes the error. */
+static void show_error(App *app, const char *summary, GError *error)
+{
+    GtkWidget *dialog = gtk_message_dialog_new(GTK_WINDOW(app->window), GTK_DIALOG_MODAL,
+                                               GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", summary);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", error->message);
+    gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    g_error_free(error);
+}
+
+/* Asks for a file to open or to save to. Returns NULL when the user backs out. */
+static char *choose_file(App *app, GtkFileChooserAction action)
+{
+    gboolean saving = action == GTK_FILE_CHOOSER_ACTION_SAVE;
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        saving ? "Save linkage" : "Open linkage", GTK_WINDOW(app->window), action, "_Cancel",
+        GTK_RESPONSE_CANCEL, saving ? "_Save" : "_Open", GTK_RESPONSE_ACCEPT, NULL);
+    GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
+
+    GtkFileFilter *linkages = gtk_file_filter_new(), *all = gtk_file_filter_new();
+    gtk_file_filter_set_name(linkages, "Linkage files (*.json)");
+    gtk_file_filter_add_pattern(linkages, "*.json");
+    gtk_file_filter_set_name(all, "All files");
+    gtk_file_filter_add_pattern(all, "*");
+    gtk_file_chooser_add_filter(chooser, linkages);
+    gtk_file_chooser_add_filter(chooser, all);
+
+    /* Beside the file on show, or failing one, where the viewer was started. */
+    char *folder = app->path ? g_path_get_dirname(app->path) : g_get_current_dir();
+    if (saving && app->path) {
+        gtk_file_chooser_set_filename(chooser, app->path);
+    } else {
+        gtk_file_chooser_set_current_folder(chooser, folder);
+        if (saving)
+            gtk_file_chooser_set_current_name(chooser, "linkage.json");
+    }
+    g_free(folder);
+    gtk_file_chooser_set_do_overwrite_confirmation(chooser, TRUE);
+
+    /* The pointer is the dialog's now: a drag in the drawing is over. */
+    app->drag = DRAG_NONE;
+    char *path = NULL;
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT)
+        path = gtk_file_chooser_get_filename(chooser);
+    gtk_widget_destroy(dialog);
+    return path;
+}
+
+static void set_path(App *app, char *path)
+{
+    g_free(app->path);
+    app->path = path;
+}
+
+static void on_open(GtkMenuItem *item, gpointer user_data)
+{
+    App *app = user_data;
+    GError *error = NULL;
+    char *path = choose_file(app, GTK_FILE_CHOOSER_ACTION_OPEN);
+    (void)item;
+
+    if (!path)
+        return;
+    if (open_linkage(app, path, &error)) {
+        set_path(app, path);
+    } else {
+        show_error(app, "The file could not be opened", error);
+        g_free(path);
+    }
+}
+
+/* Writes the linkage as it is drawn, and what is traced on it, to a file. */
+static gboolean save_linkage(App *app, const char *path, GError **error)
+{
+    SavedTraces *saved = NULL;
+    if (has_traces(app)) {
+        char *names[TRACE_COUNT];
+        for (guint t = 0; t < TRACE_COUNT; t++)
+            names[t] = g_ascii_strdown(PALETTE[app->colors[t]].name, -1);
+        saved = saved_traces_new(app->traces, (const char *const *)names, TRACE_COUNT,
+                                 kinematics_crank_angle(app->kinematics));
+        for (guint t = 0; t < TRACE_COUNT; t++)
+            g_free(names[t]);
+    }
+    gboolean done = document_save(path, app->linkage, saved, error);
+    saved_traces_free(saved);
+    return done;
+}
+
+static void on_save_as(GtkMenuItem *item, gpointer user_data)
+{
+    App *app = user_data;
+    GError *error = NULL;
+    char *path = choose_file(app, GTK_FILE_CHOOSER_ACTION_SAVE);
+    (void)item;
+
+    if (!path)
+        return;
+    if (save_linkage(app, path, &error)) {
+        show_title(app, path);
+        set_path(app, path);
+    } else {
+        show_error(app, "The linkage could not be saved", error);
+        g_free(path);
+    }
+}
+
+static void on_save(GtkMenuItem *item, gpointer user_data)
+{
+    App *app = user_data;
+    GError *error = NULL;
+
+    if (!app->path)
+        on_save_as(item, user_data);
+    else if (!save_linkage(app, app->path, &error))
+        show_error(app, "The linkage could not be saved", error);
+}
+
+static void on_quit(GtkMenuItem *item, gpointer user_data)
+{
+    App *app = user_data;
+    (void)item;
+    gtk_widget_destroy(app->window);
+}
+
+static GtkWidget *make_menu_bar(App *app)
+{
+    static const struct {
+        const char *label; /* NULL for a separator */
+        GCallback activate;
+        guint key;
+        GdkModifierType modifiers;
+    } items[] = {
+        {"_Open\342\200\246", G_CALLBACK(on_open), GDK_KEY_o, GDK_CONTROL_MASK},
+        {"_Save", G_CALLBACK(on_save), GDK_KEY_s, GDK_CONTROL_MASK},
+        {"Save _As\342\200\246", G_CALLBACK(on_save_as), GDK_KEY_s, GDK_CONTROL_MASK | GDK_SHIFT_MASK},
+        {NULL, NULL, 0, 0},
+        {"_Quit", G_CALLBACK(on_quit), GDK_KEY_q, GDK_CONTROL_MASK},
+    };
+    GtkAccelGroup *keys = gtk_accel_group_new();
+    GtkWidget *menu = gtk_menu_new();
+
+    gtk_window_add_accel_group(GTK_WINDOW(app->window), keys);
+    g_object_unref(keys);
+    for (guint i = 0; i < G_N_ELEMENTS(items); i++) {
+        GtkWidget *item = items[i].label ? gtk_menu_item_new_with_mnemonic(items[i].label)
+                                         : gtk_separator_menu_item_new();
+        if (items[i].label) {
+            g_signal_connect(item, "activate", items[i].activate, app);
+            gtk_widget_add_accelerator(item, "activate", keys, items[i].key, items[i].modifiers,
+                                       GTK_ACCEL_VISIBLE);
+        }
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+    }
+
+    GtkWidget *bar = gtk_menu_bar_new(), *file = gtk_menu_item_new_with_mnemonic("_File");
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(file), menu);
+    gtk_menu_shell_append(GTK_MENU_SHELL(bar), file);
+    return bar;
+}
+
 int main(int argc, char **argv)
 {
     gtk_init(&argc, &argv);
@@ -1295,85 +1626,41 @@ int main(int argc, char **argv)
         g_printerr("usage: %s [linkage.json]\n", argv[0]);
         return 2;
     }
-    const char *path = argc == 2 ? argv[1] : DEFAULT_FIXTURE;
 
     App app = {0};
+    app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_default_size(GTK_WINDOW(app.window), 900, 640);
+    app.content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(app.window), app.content);
+    gtk_box_pack_start(GTK_BOX(app.content), make_menu_bar(&app), FALSE, FALSE, 0);
+
+    GtkWidget *area = app.area = gtk_drawing_area_new();
+    gtk_widget_set_can_focus(area, TRUE);
+    gtk_widget_add_events(area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                                    GDK_POINTER_MOTION_MASK);
+    g_signal_connect(area, "draw", G_CALLBACK(on_draw), &app);
+    g_signal_connect(area, "button-press-event", G_CALLBACK(on_button_press), &app);
+    g_signal_connect(area, "button-release-event", G_CALLBACK(on_button_release), &app);
+    g_signal_connect(area, "motion-notify-event", G_CALLBACK(on_motion), &app);
+    gtk_box_pack_start(GTK_BOX(app.content), area, TRUE, TRUE, 0);
+    g_signal_connect(app.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+
     GError *error = NULL;
-    app.linkage = linkage_load(path, &error);
-    if (!app.linkage) {
+    if (!open_linkage(&app, argc == 2 ? argv[1] : DEFAULT_FIXTURE, &error)) {
         g_printerr("%s\n", error->message);
         g_error_free(error);
         return 1;
     }
-    app.kinematics = kinematics_new(app.linkage, &error);
-    app.bounds = app.kinematics ? kinematics_reach(app.kinematics) : linkage_bounds(app.linkage);
-    start_traces(&app);
-    if (app.kinematics)
-        measure_panel(&app);
-    app.caption = make_caption(&app, error);
-    g_clear_error(&error);
+    if (argc == 2)
+        app.path = g_canonicalize_filename(argv[1], NULL);
 
-    char *name = g_path_get_basename(path);
-    char *title = g_strdup_printf("%s — linkage", name);
-    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(window), title);
-    gtk_window_set_default_size(GTK_WINDOW(window), 900, 640);
-    g_free(title);
-    g_free(name);
-
-    GtkWidget *area = app.area = gtk_drawing_area_new();
-    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_container_add(GTK_CONTAINER(window), content);
-    g_signal_connect(area, "draw", G_CALLBACK(on_draw), &app);
-    if (app.kinematics) {
-        app.motor = motor_new(app.kinematics, RUN_SPEED);
-        app.run_button = gtk_toggle_button_new_with_mnemonic("_Run crank");
-        gtk_widget_set_tooltip_text(app.run_button,
-                                    "Turn the crank until it reaches a limit; "
-                                    "the next run goes back the other way");
-        g_signal_connect(app.run_button, "toggled", G_CALLBACK(on_run_toggled), &app);
-        gtk_widget_set_valign(app.run_button, GTK_ALIGN_START);
-        GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 18);
-        gtk_container_set_border_width(GTK_CONTAINER(bar), 6);
-        gtk_box_pack_start(GTK_BOX(bar), app.run_button, FALSE, FALSE, 0);
-        if (has_traces(&app)) {
-            GtkWidget *clear_button = gtk_button_new_with_mnemonic("_Clear paths");
-            gtk_widget_set_tooltip_text(clear_button,
-                                        "Forget the curves drawn so far; "
-                                        "they start again from where the crank is now");
-            g_signal_connect(clear_button, "clicked", G_CALLBACK(on_clear_paths), &app);
-            gtk_widget_set_valign(clear_button, GTK_ALIGN_START);
-            gtk_box_pack_start(GTK_BOX(bar), clear_button, FALSE, FALSE, 0);
-            GtkWidget *color_menus = make_color_menus(&app);
-            gtk_widget_set_valign(color_menus, GTK_ALIGN_START);
-            gtk_box_pack_start(GTK_BOX(bar), color_menus, FALSE, FALSE, 0);
-        }
-        gtk_box_pack_start(GTK_BOX(bar), make_length_fields(&app), TRUE, TRUE, 0);
-        gtk_box_pack_start(GTK_BOX(content), bar, FALSE, FALSE, 0);
-
-        gtk_widget_set_can_focus(area, TRUE);
-        gtk_widget_add_events(area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
-                                        GDK_POINTER_MOTION_MASK);
-        g_signal_connect(area, "button-press-event", G_CALLBACK(on_button_press), &app);
-        g_signal_connect(area, "button-release-event", G_CALLBACK(on_button_release), &app);
-        g_signal_connect(area, "motion-notify-event", G_CALLBACK(on_motion), &app);
-    }
-    gtk_box_pack_start(GTK_BOX(content), area, TRUE, TRUE, 0);
-    g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
-
-    gtk_widget_show_all(window);
+    gtk_widget_show_all(app.window);
     gtk_main();
 
-    if (app.scrollbar_idle)
-        g_source_remove(app.scrollbar_idle);
-    g_free(app.caption);
-    g_free(app.problem);
-    if (app.fields)
-        g_array_free(app.fields, TRUE);
-    motor_free(app.motor);
-    for (guint t = 0; t < TRACE_COUNT; t++)
-        trace_free(app.traces[t]);
-    kinematics_free(app.kinematics);
-    linkage_free(app.linkage);
+    /* The window took its widgets with it, and a run in progress. */
+    app.toolbar = NULL;
+    app.tick_id = 0;
+    close_linkage(&app);
+    g_free(app.path);
     return 0;
 }

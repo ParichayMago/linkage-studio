@@ -79,6 +79,39 @@ static gboolean find_holders(const Linkage *linkage, const gboolean *placed, gui
     return FALSE;
 }
 
+/* The side of its holders that the file puts a dyad's joint on, or
+   `otherwise` when the file does not say. */
+static double side_on_file(const Linkage *linkage, const Dyad *dyad, double otherwise)
+{
+    for (guint i = 0; i < linkage->turns->len; i++) {
+        const Turn *turn = &g_array_index(linkage->turns, Turn, i);
+        if (turn->c != dyad->joint)
+            continue;
+        if (turn->a == dyad->a && turn->b == dyad->b)
+            return 1;
+        if (turn->a == dyad->b && turn->b == dyad->a)
+            return -1;
+    }
+    return otherwise;
+}
+
+/* Sets down the side each dyad's joint is on, which it keeps from now on,
+   for a file to hold. */
+static void note_sides(Kinematics *k)
+{
+    GArray *turns = k->linkage->turns;
+    g_array_set_size(turns, 0);
+    for (guint i = 0; i < k->dyads->len; i++) {
+        const Dyad *dyad = &g_array_index(k->dyads, Dyad, i);
+        Turn turn = {dyad->a, dyad->b, dyad->joint};
+        if (dyad->side < 0) {
+            turn.a = dyad->b;
+            turn.b = dyad->a;
+        }
+        g_array_append_val(turns, turn);
+    }
+}
+
 /* Orders the moving joints so each follows the two joints that hold it. */
 static gboolean plan_dyads(Kinematics *k, GError **error)
 {
@@ -100,6 +133,10 @@ static gboolean plan_dyads(Kinematics *k, GError **error)
             const Joint *a = joint_at(linkage, dyad.a), *b = joint_at(linkage, dyad.b);
             double cross = (b->x - a->x) * (joint->y - a->y) - (b->y - a->y) * (joint->x - a->x);
             dyad.side = cross < 0 ? -1 : 1;
+            /* On the line from a to b, as near as the links are held to
+               their lengths, the sign is only rounding: the file may say. */
+            if (fabs(cross) <= k->tolerance * hypot(b->x - a->x, b->y - a->y))
+                dyad.side = side_on_file(linkage, &dyad, dyad.side);
             g_array_append_val(k->dyads, dyad);
             placed[i] = TRUE;
             progress = TRUE;
@@ -343,6 +380,7 @@ Kinematics *kinematics_new(Linkage *linkage, GError **error)
         kinematics_free(k);
         return NULL;
     }
+    note_sides(k);
     measure_reach(k);
     return k;
 }

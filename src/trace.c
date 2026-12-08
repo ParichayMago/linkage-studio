@@ -92,6 +92,18 @@ gboolean trace_restart(Trace *trace, double crank_angle, double *low, double *hi
     return TRUE;
 }
 
+TraceAngles trace_angles(const Trace *trace)
+{
+    TraceAngles angles = {trace->low, trace->high, trace->visited_low, trace->visited_high};
+    return angles;
+}
+
+void trace_set_visited(Trace *trace, double low, double high)
+{
+    trace->visited_low = low;
+    trace->visited_high = high;
+}
+
 void trace_free(Trace *trace)
 {
     if (!trace)

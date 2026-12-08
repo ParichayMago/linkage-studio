@@ -25,10 +25,40 @@ After the colour buttons there is a field for the length of each link, named by 
 - The link between two fixed joints is changed by moving one of them along it, the crank's own pivot only if the other cannot move. Where fixed joints brace each other, so that neither end is free to move, the field is greyed out.
 - When there are more fields than fit across the window, the row scrolls sideways.
 
-The lengths are not saved to the file.
+The lengths are kept by saving the linkage from the File menu.
 
 The "Run crank" toggle turns the crank by itself at 45° a second. It switches itself off when the crank reaches a limit, and the next run goes back the other way; a crank with no limits runs until the toggle is switched off. Switching it off partway, or taking hold of the crank, stops the run, and the next one carries on the same way. A traced point can be moved during a run: while it is held it stays at the spot on the coupler nearest the pointer, sliding along as the coupler moves under it.
 
-`make test` runs the kinematics, link length, trace and motor tests.
+### Saving and opening
+
+The File menu has Open (Ctrl+O), Save (Ctrl+S), Save As (Shift+Ctrl+S) and Quit (Ctrl+Q).
+
+Save writes the linkage as it is drawn: the joints where they are now, so the lengths typed and the crank's angle go with them, and both traced points with where each sits on the coupler, its colour and its curve. Open shows a file in place of the linkage on show, and one that was saved comes back as it was, curves included. A file with no traced points in it, such as the fixture, opens with the two points at their starting places.
+
+- Save writes to the file that was opened or last saved to. The fixture that `make run` shows when no file is given is not written over: the first Save asks for a name, as Save As does.
+- Nothing asks before a linkage that has not been saved is replaced by Open, or before Quit.
+- A file that cannot be read, or whose traced points are not ones the viewer can show (two of them, in two different colours from the menu), is refused with a message, and the linkage on show stays.
+
+A saved file is a linkage file like the fixture, with two members more:
+
+```json
+"counterclockwise": [["B", "D", "C"]],
+"traces": {
+  "crank": 70.2,
+  "drawn": [25.0, 70.2],
+  "visited": [25.0, 70.2],
+  "points": [
+    {"along": 0.5, "color": "green", "path": [[40, 25], [39.9, 25.1]]},
+    {"along": 0.3333, "color": "pink", "path": [[31.7, 23.3], [31.6, 23.4]]}
+  ]
+}
+```
+
+- `counterclockwise` says which way the linkage is put together: going from B to D and on to C turns counter-clockwise. It is only looked at when the pose has C on the line from B to D, as it is with the crank against a limit, where the coordinates cannot say.
+- `crank` is the crank's angle in degrees, `drawn` the crank angles the curves cover and `visited` the ones the crank has been turned to, which is more than `drawn` only after a change of lengths has put some of them out of reach.
+- `along` is how far along the coupler a point sits, from 0 at the crank end to 1.
+- `path` is the curve, in the file's coordinates, for other programs to draw. The viewer does not read it: it draws the curves again by turning the linkage through the `drawn` angles, so editing `path` by hand changes nothing.
+
+`make test` runs the kinematics, link length, trace, file and motor tests.
 
 The Linux desktop environment has GTK 3, Cairo and SDL2 development files. Xvfb and xdotool are installed for headless interaction tests.
