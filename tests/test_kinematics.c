@@ -485,7 +485,7 @@ static void test_lengths_reject_what_cannot_be(void)
     linkage_free(linkage);
 }
 
-static void test_lengths_keep_crank_as_near_as_they_can(void)
+static void test_lengths_are_solved_from_where_the_crank_is(void)
 {
     Linkage *linkage = load(FOUR_BAR);
     Kinematics *kinematics = drive(linkage);
@@ -504,29 +504,45 @@ static void test_lengths_keep_crank_as_near_as_they_can(void)
     g_assert_cmpfloat_with_epsilon(distance(linkage, C, D), cd, 1e-4);
     g_assert_cmpfloat_with_epsilon(distance(linkage, B, D), 30 + cd, 1e-6);
 
-    /* It has not forgotten where it was put: lengths that fit there again
-       bring it back, whatever was tried in between. */
+    /* That is where the crank is now. Lengths that fit there leave it
+       there and are solved from there: it does not go back to where it was
+       before the coupler of 30 moved it, though they would fit there too. */
+    double moved_to = kinematics_crank_angle(kinematics);
     g_assert_true(resize(linkage, kinematics, BC, 45));
-    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, angle);
-    Point *by_way_of_30 = joint_positions(linkage);
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, moved_to);
     g_assert_true(resize(linkage, kinematics, BC, bc));
-    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, angle);
-    assert_joint_at(linkage, B, 15, 20);
-    assert_joint_at(linkage, C, 65, 30);
-    g_assert_true(resize(linkage, kinematics, BC, 45));
-    Point *direct = joint_positions(linkage);
-    g_assert_cmpmem(by_way_of_30, linkage->joints->len * sizeof(Point), direct,
-                    linkage->joints->len * sizeof(Point));
-    g_free(by_way_of_30);
-    g_free(direct);
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, moved_to);
+    assert_joint_at(linkage, B, 25 * cos(moved_to), 25 * sin(moved_to));
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), bc, 1e-9);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, C, D), cd, 1e-9);
+    g_assert_cmpfloat(side(linkage, B, D, C), >, 0);
 
-    /* Turning the crank by hand puts it somewhere new to stay. */
-    g_assert_true(resize(linkage, kinematics, BC, 30));
+    /* The file's lengths, then, with the crank elsewhere than the file has
+       it; and a linkage that had not been by way of 30 is still at the
+       file's angle with the same lengths. */
+    Linkage *untouched = load(FOUR_BAR);
+    Kinematics *direct = drive(untouched);
+    g_assert_true(resize(untouched, direct, BC, 45));
+    g_assert_true(resize(untouched, direct, BC, bc));
+    g_assert_cmpfloat(kinematics_crank_angle(direct), ==, angle);
+    assert_joint_at(untouched, B, 15, 20);
+    assert_joint_at(untouched, C, 65, 30);
+    kinematics_free(direct);
+    linkage_free(untouched);
+
+    /* A length that does not fit changes nothing, the crank's angle
+       included. */
+    g_assert_false(resize(linkage, kinematics, BC, 500));
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, moved_to);
+
+    /* Turned by hand, it is solved from where the hand left it. */
     g_assert_cmpfloat_with_epsilon(kinematics_turn_crank(kinematics, -0.1), -0.1, 1e-12);
+    g_assert_true(resize(linkage, kinematics, BC, 45));
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), moved_to - 0.1, 1e-12);
     g_assert_true(resize(linkage, kinematics, BC, bc));
-    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), limit - 0.1, 1e-6);
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), moved_to - 0.1, 1e-12);
 
-    /* Going over old ground again is not turning it by hand. */
+    /* Going over old ground again leaves it where it is. */
     guint watched = 0;
     kinematics_watch(kinematics, count_pose, &watched);
     double turned_to = kinematics_crank_angle(kinematics);
@@ -542,8 +558,10 @@ static void test_lengths_keep_crank_as_near_as_they_can(void)
     /* Down 0.2 at a pose every quarter degree; up, the links stop it at once. */
     g_assert_cmpuint(watched, >=, 45);
     g_assert_cmpuint(watched, <=, 49);
+    /* So the next lengths are solved from there too, and not from an end
+       of the ground gone over. */
     g_assert_true(resize(linkage, kinematics, BC, bc));
-    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, turned_to);
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, at);
     g_free(before);
     g_free(after);
 
@@ -1970,8 +1988,8 @@ int main(int argc, char **argv)
     g_test_add_func("/kinematics/rejects-undrivable-linkages", test_rejects_undrivable_linkages);
     g_test_add_func("/lengths/resize-links", test_lengths_resize_links);
     g_test_add_func("/lengths/reject-what-cannot-be", test_lengths_reject_what_cannot_be);
-    g_test_add_func("/lengths/keep-crank-as-near-as-they-can",
-                    test_lengths_keep_crank_as_near_as_they_can);
+    g_test_add_func("/lengths/are-solved-from-where-the-crank-is",
+                    test_lengths_are_solved_from_where_the_crank_is);
     g_test_add_func("/lengths/move-fixed-joints", test_lengths_move_fixed_joints);
     g_test_add_func("/trace/grows-with-new-ground-only", test_trace_grows_with_new_ground_only);
     g_test_add_func("/trace/follows-moved-point", test_trace_follows_moved_point);

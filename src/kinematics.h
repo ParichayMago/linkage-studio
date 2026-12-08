@@ -50,9 +50,11 @@ double kinematics_length(const Kinematics *kinematics, guint link);
 gboolean kinematics_can_resize(const Kinematics *kinematics, guint link);
 
 /* Gives every link the length in `lengths`, which has one for each of
-   Linkage.links, and moves the joints to suit: the crank keeps the angle it
-   was last turned to if the links can be joined there, and otherwise takes
-   the nearest angle where they can. Lengths that change must be finite and
+   Linkage.links, and moves the joints to suit: the crank stays at the angle
+   it is at if the links can be joined there, and otherwise takes the
+   nearest angle where they can. That is where it is from then on: the next
+   lengths are solved from there, and not from where the crank was before
+   other lengths moved it. Lengths that change must be finite and
    above zero. Returns FALSE and changes nothing when a length is not
    allowed, or when the links cannot be joined at any crank angle. The
    reach is measured again; the watcher is not called. */
@@ -67,5 +69,5 @@ void kinematics_watch(Kinematics *kinematics, KinematicsPoseFunc func, gpointer 
 /* Turns the crank from where it is up to `high` and down to `low`, as far
    each way as the links allow, with the watcher seeing every pose, and then
    puts the linkage back as it was. For going over old ground again after
-   kinematics_set_lengths: nothing counts as having been turned. */
+   kinematics_set_lengths. */
 void kinematics_revisit(Kinematics *kinematics, double low, double high);

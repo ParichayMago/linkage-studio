@@ -22,7 +22,7 @@ The "Clear paths" button after the speed slider wipes the point's curve, removes
 
 After the colour button there is a field for the length of each link, named by the joints it joins. Type a length and the drawing follows at every keystroke, with no Enter needed:
 
-- The crank keeps its angle and the other joints move to where the new lengths put them. If the links cannot be joined at that angle, the crank goes to the nearest angle where they can, and comes back when a later length allows it.
+- The crank stays where it is and the other joints move to where the new lengths put them. If the links cannot be joined at that angle, the crank goes to the nearest angle where they can, and that is where it is from then on: the next length is worked out from there, and the crank does not go back to its earlier angle when a later length would allow it. Since the drawing follows every keystroke, a number typed digit by digit can move the crank on the way: 70 typed over a length of 68 passes through 7, and if the links can only be joined with 7 at another crank angle, the crank is left at that angle.
 - Each curve is redrawn as the new linkage's path over the crank positions already visited, as far as the crank can still reach them, and the view is sized again for the new linkage's reach.
 - A length that will not do (not a number above zero, or one the links cannot be joined with at any crank angle) turns its field red, a line under the caption says what is wrong, and the drawing keeps the last lengths that worked. The other fields go on working meanwhile. A field with nothing in it yet is just waiting.
 - Escape puts a field back to the length drawn, and so does leaving it empty.

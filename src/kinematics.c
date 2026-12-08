@@ -21,9 +21,6 @@ struct Kinematics {
     gboolean has_crank_link; /* the driver is one of the linkage's links */
     guint crank_link;        /* which one; it sets the radius */
     double radius, angle;
-    /* Where the crank was last turned to. A change of lengths can leave the
-       crank short of this angle; later changes still aim for it. */
-    double wanted;
     GArray *dyads;    /* in the order they must be solved */
     double *lengths;  /* length of each link */
     double tolerance; /* how far a link may be from its length */
@@ -251,7 +248,6 @@ double kinematics_turn_crank(Kinematics *k, double delta)
             commit(k, limit);
         break;
     }
-    k->wanted = k->angle;
     return k->angle - start;
 }
 
@@ -281,13 +277,13 @@ static gboolean sweep(Kinematics *k, double direction)
 /* Where the linkage is, for putting it back after moving it about. */
 typedef struct {
     Point *joints;
-    double angle, wanted;
+    double angle;
 } Home;
 
 static Home leave_home(const Kinematics *k)
 {
     guint count = k->linkage->joints->len;
-    Home home = {g_new(Point, count), k->angle, k->wanted};
+    Home home = {g_new(Point, count), k->angle};
     for (guint i = 0; i < count; i++) {
         home.joints[i].x = joint_at(k->linkage, i)->x;
         home.joints[i].y = joint_at(k->linkage, i)->y;
@@ -302,7 +298,6 @@ static void go_home(Kinematics *k, const Home *home)
         joint_at(k->linkage, i)->y = home->joints[i].y;
     }
     k->angle = home->angle;
-    k->wanted = home->wanted;
 }
 
 /* Measures the reach from the present pose, unseen by the watcher. */
@@ -359,7 +354,7 @@ Kinematics *kinematics_new(Linkage *linkage, GError **error)
     k->pivot = pivot;
     k->end = end;
     k->radius = radius;
-    k->angle = k->wanted = atan2(end_joint->y - pivot_joint->y, end_joint->x - pivot_joint->x);
+    k->angle = atan2(end_joint->y - pivot_joint->y, end_joint->x - pivot_joint->x);
     k->dyads = g_array_new(FALSE, FALSE, sizeof(Dyad));
     k->lengths = g_new(double, linkage->links->len);
     k->candidate = g_new(Point, linkage->joints->len);
@@ -541,7 +536,8 @@ gboolean kinematics_set_lengths(Kinematics *k, const double *lengths)
     set_tolerance(k);
 
     double angle;
-    gboolean fits = nearest_pose(k, k->wanted, &angle);
+    /* From where the crank is, wherever earlier lengths have left it. */
+    gboolean fits = nearest_pose(k, k->angle, &angle);
     if (fits) {
         place(k, angle);
         measure_reach(k);
