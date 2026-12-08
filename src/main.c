@@ -83,6 +83,9 @@ static const struct {
 /* Longest time one frame may move the crank for, so that a stalled frame
    does not show as a jump. */
 #define MAX_FRAME_SECONDS 0.05
+/* Seconds the run toggle stays lit after the links have stopped the crank,
+   so that the stop is seen to be one. */
+#define STOP_BEAT 0.6
 
 typedef enum {
     DRAG_NONE,
@@ -880,14 +883,18 @@ static gboolean on_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer user_d
     double seconds = app->last_tick ? (now - app->last_tick) / 1e6 : 0;
     app->last_tick = now;
 
-    gboolean running = motor_advance(app->motor, fmin(seconds, MAX_FRAME_SECONDS));
+    /* The pause at a stop is timed as it is: nothing moves in it to jump. */
+    if (!motor_is_stopped(app->motor))
+        seconds = fmin(seconds, MAX_FRAME_SECONDS);
+    gboolean running = motor_advance(app->motor, seconds);
     if (app->drag == DRAG_TRACE_POINT)
         slide_trace_point(app, widget);
     gtk_widget_queue_draw(widget);
     if (running)
         return G_SOURCE_CONTINUE;
 
-    /* Stopped at a limit: this callback ends here, and the toggle pops out. */
+    /* Stopped at a limit, a beat ago: this callback ends here, and the
+       toggle pops out. */
     app->tick_id = 0;
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->run_button), FALSE);
     return G_SOURCE_REMOVE;
@@ -1586,6 +1593,7 @@ static gboolean open_linkage(App *app, const char *path, GError **error)
     if (app->kinematics) {
         measure_panel(app);
         app->motor = motor_new(app->kinematics, app->speed * G_PI / 180);
+        motor_set_stop_pause(app->motor, STOP_BEAT);
         app->toolbar = make_toolbar(app);
         gtk_box_pack_start(GTK_BOX(app->content), app->toolbar, FALSE, FALSE, 0);
         gtk_box_reorder_child(GTK_BOX(app->content), app->toolbar, 1); /* under the menu bar */

@@ -1842,6 +1842,88 @@ static void test_motor_changes_speed_during_a_run(void)
     linkage_free(linkage);
 }
 
+/* With a pause set, a run that the links stop goes on for that long with
+   the crank held at the stop, and a run that nothing stops has no pause. */
+static void test_motor_pauses_at_a_stop(void)
+{
+    const double pause = 0.6;
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    Motor *motor = motor_new(kinematics, 1);
+    double limit = crank_limit(linkage);
+    double start = kinematics_crank_angle(kinematics);
+    motor_set_stop_pause(motor, pause);
+
+    /* Up to the limit, and on for the pause without moving from it. */
+    int stopped_at = 0, frames = 0;
+    motor_start(motor);
+    g_assert_false(motor_is_stopped(motor));
+    for (gboolean running = TRUE; running; frames++) {
+        g_assert_cmpint(frames, <, 1000);
+        running = motor_advance(motor, FRAME);
+        if (motor_is_stopped(motor)) {
+            g_assert_true(running);
+            if (!stopped_at)
+                stopped_at = frames + 1;
+            g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), limit, 1e-6);
+        }
+    }
+    g_assert_cmpint(stopped_at, >, 0);
+    g_assert_cmpfloat_with_epsilon(stopped_at * FRAME, limit - start, FRAME);
+    g_assert_cmpint(frames - stopped_at, ==, (int)lround(pause / FRAME));
+    g_assert_false(motor_is_stopped(motor));
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), limit, 1e-6);
+
+    /* The next run goes back, all the way to the other limit, and pauses
+       there in its turn. */
+    double seconds = run_motor(motor, 60);
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), -limit, 1e-6);
+    g_assert_cmpfloat_with_epsilon(seconds, 2 * limit + pause, FRAME);
+
+    /* A run begun during the pause takes its place: it turns the crank back
+       at once. */
+    motor_start(motor);
+    while (!motor_is_stopped(motor))
+        g_assert_true(motor_advance(motor, FRAME));
+    g_assert_true(motor_advance(motor, FRAME));
+    g_assert_true(motor_is_stopped(motor));
+    motor_start(motor);
+    g_assert_false(motor_is_stopped(motor));
+    g_assert_true(motor_advance(motor, FRAME));
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), limit - FRAME, 1e-6);
+
+    /* One long frame is the whole pause. */
+    while (!motor_is_stopped(motor))
+        g_assert_true(motor_advance(motor, FRAME));
+    g_assert_false(motor_advance(motor, pause));
+
+    /* A linkage that cannot move at all is stopped from the first, and
+       pauses like any other. */
+    Linkage *rigid = load_text(BRACED);
+    Kinematics *held = drive(rigid);
+    Motor *stuck = motor_new(held, 1);
+    motor_set_stop_pause(stuck, pause);
+    g_assert_cmpfloat_with_epsilon(run_motor(stuck, 60), pause + 2 * FRAME, FRAME);
+    motor_free(stuck);
+    kinematics_free(held);
+    linkage_free(rigid);
+
+    /* A crank that goes all the way round never stops, so never pauses. */
+    Linkage *rocker = load(CRANK_ROCKER_FIXTURE);
+    Kinematics *turning = drive(rocker);
+    Motor *free_motor = motor_new(turning, 1);
+    motor_set_stop_pause(free_motor, pause);
+    g_assert_cmpfloat(run_motor(free_motor, 20), ==, -1);
+    g_assert_false(motor_is_stopped(free_motor));
+    motor_free(free_motor);
+    kinematics_free(turning);
+    linkage_free(rocker);
+
+    motor_free(motor);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
 static void test_motor_gives_up_on_rigid_linkage(void)
 {
     Linkage *linkage = load_text(BRACED);
@@ -1913,6 +1995,7 @@ int main(int argc, char **argv)
     g_test_add_func("/motor/turns-back-when-started-at-limit", test_motor_turns_back_when_started_at_limit);
     g_test_add_func("/motor/carries-on-after-interruption", test_motor_carries_on_after_interruption);
     g_test_add_func("/motor/changes-speed-during-a-run", test_motor_changes_speed_during_a_run);
+    g_test_add_func("/motor/pauses-at-a-stop", test_motor_pauses_at_a_stop);
     g_test_add_func("/motor/gives-up-on-rigid-linkage", test_motor_gives_up_on_rigid_linkage);
     g_test_add_func("/motor/keeps-turning-a-full-crank", test_motor_keeps_turning_a_full_crank);
     return g_test_run();
