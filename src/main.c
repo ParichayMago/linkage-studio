@@ -1093,6 +1093,18 @@ static gboolean parse_length(const char *text, double *length)
     return TRUE;
 }
 
+/* A length as it was typed, to go in a sentence: without the spaces around
+   it, or a decimal point that has nothing after it yet, which would read as
+   a full stop. */
+static char *typed_length(const char *text)
+{
+    char *typed = g_strstrip(g_strdup(text));
+    size_t end = strlen(typed);
+    if (end > 1 && (typed[end - 1] == '.' || typed[end - 1] == ','))
+        typed[end - 1] = 0;
+    return typed;
+}
+
 /* Adds an item to a list written "a, b and c", which has `count` items. */
 static void append_listed(GString *list, guint index, guint count, const char *item)
 {
@@ -1124,7 +1136,7 @@ static void show_problems(App *app)
 
         char *name = link_name(app, field->link), *shown = format_length(has);
         if (read) {
-            char *asked = g_strstrip(g_strdup(text));
+            char *asked = typed_length(text);
             g_ptr_array_add(unjoined, g_strdup_printf("%s at %s", name, asked));
             g_free(asked);
         } else {
