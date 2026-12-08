@@ -4,9 +4,9 @@ fixtures/four-bar.json gives pivot positions for a movable four-bar linkage.
 
 ## Viewer
 
-`make run` builds `build/linkage-view` (C, GTK 3 and Cairo) and opens the fixture: joints are drawn at their file coordinates at one uniform scale with y up, fixed joints get a ground symbol, and the link between two fixed joints is dashed. Pass another file as `./build/linkage-view path.json`.
+`make run` builds `build/linkage-view` (C, GTK 3 and Cairo) and opens the fixture: joints are drawn at their file coordinates at one uniform scale with y up, fixed joints get a ground symbol, and the link between two fixed joints is dashed. Each joint is labelled with its name. A small panel in the bottom right corner gives the crank angle as it is now, in degrees, counter-clockwise from +x and between -180° and 180°. While the green point is being dragged, the panel grows a row at the top, marked with a green dot, that gives the point's coordinates. The panel sits in the margin kept around the linkage, clear of every pose it can reach. Pass another file as `./build/linkage-view path.json`.
 
-Drag the orange end of the `driver` link to turn it about its fixed joint; the other joints follow so that every link keeps its length, and the crank stops where the links can reach no further. The view is sized once to hold every reachable pose, so it does not rescale while dragging. A linkage can be moved when each other moving joint is linked to two joints that are fixed or already placed.
+Drag the `driver` link (the crank, drawn orange) to turn it about its fixed joint: take hold of it anywhere along its length. The other joints follow so that every link keeps its length, and the crank stops where the links can reach no further. A press right on the crank's fixed joint takes hold as well, and the crank starts to follow once the pointer has moved off the joint. The view is sized once to hold every reachable pose, so it does not rescale while dragging. A linkage can be moved when each other moving joint is linked to two joints that are fixed or already placed.
 
 The green point on the coupler (the link from the crank end to the next moving joint) leaves a green curve behind it as the crank turns. The curve stays on screen and covers every crank position visited so far.
 

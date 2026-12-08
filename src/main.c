@@ -8,12 +8,26 @@
 
 #define DEFAULT_FIXTURE "fixtures/four-bar.json"
 
-#define MARGIN 100.0 /* px kept free around the linkage for labels */
+/* px kept free around the linkage, for the joints' labels and for the panel
+   in the corner, whose two rows are well short of it. */
+#define MARGIN 100.0
+#define PANEL_INSET 8.0 /* px between the panel and the widget's edges */
+#define PANEL_PADDING 7.0
+#define PANEL_ROW 17.0 /* px from one row of the panel to the next */
+#define PANEL_COLUMN_GAP 14.0
+#define CRANK_HEADING "Crank" /* before the crank angle in the panel */
+#define PANEL_DOT_RADIUS 4.0  /* the dot that stands for the traced point in the panel */
 #define JOINT_RADIUS 6.0
 #define HANDLE_RADIUS 8.0
 #define GRAB_RADIUS 16.0 /* px around the crank end that start a drag */
+#define CRANK_GRAB_RADIUS 10.0 /* px either side of the crank's line that start a drag */
+/* px around the crank pivot where the pointer is too close to take hold by:
+   a pixel of travel there is a large swing about the pivot. */
+#define PIVOT_CLEARANCE 8.0
 #define LABEL_GAP 14.0
-#define GROUND_LABEL_GAP 26.0 /* clears the ground symbol under a fixed joint */
+#define GROUND_HALF_WIDTH 18.0 /* px a ground symbol reaches to each side of its joint */
+#define GROUND_DEPTH 24.0      /* px a ground symbol reaches below its joint */
+#define GROUND_LABEL_GAP 4.0   /* px kept free between a ground symbol and a label */
 #define TRACE_ALONG 0.5 /* where the traced point starts: halfway along the coupler */
 #define TRACE_DOT_RADIUS 5.5
 /* px around the traced point that start a drag of it. Smaller than
@@ -32,6 +46,17 @@ typedef enum {
     DRAG_TRACE_POINT,
 } Drag;
 
+/* Layout of the panel that gives the crank angle and, in a row above it that
+   shows only while the traced point is dragged, that point's coordinates. It
+   is measured once, so that it holds every value the linkage can reach
+   without changing width. */
+typedef struct {
+    double width;
+    double height;       /* with the crank angle's row alone */
+    double number_width; /* each of the point's two columns, x and y */
+    double ascent;       /* from the top of a row to its baseline */
+} Panel;
+
 typedef struct {
     Linkage *linkage;
     Kinematics *kinematics; /* NULL when the linkage cannot be driven */
@@ -39,10 +64,14 @@ typedef struct {
     Link coupler;           /* the link the traced point rides on; valid with trace */
     char *caption;
     Bounds bounds; /* what the view keeps in sight */
+    Panel panel; /* valid when the linkage can be driven; there is none otherwise */
     Drag drag;
     /* What is dragged minus where the pointer asked it to be when the drag
        began: an angle for the crank, a fraction of the coupler for the point. */
     double grab_offset;
+    /* A crank drag that began too close to the pivot to set grab_offset; it
+       is set, and the crank starts to follow, once the pointer is clear. */
+    gboolean grab_pending;
     double pointer_x, pointer_y; /* where the pointer last was during a drag */
 
     Motor *motor;          /* runs the crank; NULL when the linkage cannot be driven */
@@ -185,7 +214,7 @@ static void draw_trace_point(cairo_t *cr, const App *app, const View *view)
 
 static void draw_ground_symbol(cairo_t *cr, double x, double y)
 {
-    const double half = 12, drop = 18, hatch = 6;
+    const double hatch = 6, half = GROUND_HALF_WIDTH - hatch, drop = GROUND_DEPTH - hatch;
 
     cairo_set_source_rgb(cr, 0.2, 0.2, 0.2);
     cairo_set_line_width(cr, 1.5);
@@ -193,9 +222,9 @@ static void draw_ground_symbol(cairo_t *cr, double x, double y)
     cairo_line_to(cr, x - half, y + drop);
     cairo_line_to(cr, x + half, y + drop);
     cairo_close_path(cr);
-    cairo_move_to(cr, x - half - 6, y + drop);
-    cairo_line_to(cr, x + half + 6, y + drop);
-    for (double hx = x - half; hx <= x + half + 6; hx += 6) {
+    cairo_move_to(cr, x - half - hatch, y + drop);
+    cairo_line_to(cr, x + half + hatch, y + drop);
+    for (double hx = x - half; hx <= x + half + hatch; hx += hatch) {
         cairo_move_to(cr, hx, y + drop);
         cairo_line_to(cr, hx - hatch, y + drop + hatch);
     }
@@ -228,11 +257,52 @@ static void draw_joints(cairo_t *cr, const App *app, const View *view)
     }
 }
 
-/* A coordinate to one decimal place, without a trailing ".0". */
-static double tidy(double value)
+static void set_text_font(cairo_t *cr)
+{
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 13);
+}
+
+static double text_width(cairo_t *cr, const char *text)
+{
+    cairo_text_extents_t extents;
+    cairo_text_extents(cr, text, &extents);
+    return extents.x_advance;
+}
+
+/* Writes a coordinate as the panel shows it: to one decimal place. */
+static void format_coordinate(char *text, gsize size, double value)
 {
     double rounded = round(value * 10) / 10;
-    return rounded == 0 ? 0 : rounded; /* never "-0" */
+    g_snprintf(text, size, "%.1f", rounded == 0 ? 0 : rounded); /* never "-0.0" */
+}
+
+/* Writes a crank angle, given in radians, as the panel shows it: in degrees
+   counter-clockwise from +x, above -180 and up to 180 however many turns the
+   crank has made. */
+static void format_angle(char *text, gsize size, double angle)
+{
+    double degrees = round(remainder(angle, 2 * G_PI) * 180 / G_PI * 10) / 10;
+    if (degrees <= -180)
+        degrees += 360;
+    g_snprintf(text, size, "%.1f\302\260", degrees == 0 ? 0 : degrees);
+}
+
+/* How far from a fixed joint, along the unit direction given, the middle of
+   a label's box has to be for the box to clear the joint's ground symbol:
+   the symbol fills a box that hangs from the joint, and the label has to be
+   past one side of it. */
+static double ground_label_distance(double dir_x, double dir_y, double half_width,
+                                    double half_height)
+{
+    double distance = INFINITY;
+    if (dir_x != 0)
+        distance = (GROUND_HALF_WIDTH + GROUND_LABEL_GAP + half_width) / fabs(dir_x);
+    if (dir_y > 0)
+        distance = fmin(distance, (GROUND_DEPTH + GROUND_LABEL_GAP + half_height) / dir_y);
+    else if (dir_y < 0)
+        distance = fmin(distance, (GROUND_LABEL_GAP + half_height) / -dir_y);
+    return distance;
 }
 
 static void draw_labels(cairo_t *cr, const App *app, const View *view)
@@ -247,8 +317,7 @@ static void draw_labels(cairo_t *cr, const App *app, const View *view)
     }
 
     cairo_set_source_rgb(cr, 0.1, 0.1, 0.1);
-    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, 13);
+    set_text_font(cr);
 
     for (guint i = 0; i < count; i++) {
         const Joint *joint = joint_at(app, i);
@@ -267,23 +336,137 @@ static void draw_labels(cairo_t *cr, const App *app, const View *view)
             dir_y /= length;
         }
 
-        char *text = g_strdup_printf("%s (%g, %g)", joint->name, tidy(joint->x), tidy(joint->y));
         cairo_text_extents_t extents;
-        cairo_text_extents(cr, text, &extents);
+        cairo_text_extents(cr, joint->name, &extents);
         /* Half-extent of the text box along the push direction, so the whole
-           box ends up at least `gap` from the joint. */
-        double gap = joint->fixed ? GROUND_LABEL_GAP : LABEL_GAP;
+           box ends up at least LABEL_GAP from the joint. */
         double reach = (fabs(dir_x) * extents.width + fabs(dir_y) * extents.height) / 2;
-        double text_x = x + dir_x * (gap + reach) - extents.width / 2;
-        double text_y = y + dir_y * (gap + reach) - extents.height / 2;
+        double distance = LABEL_GAP + reach;
+        if (joint->fixed)
+            distance = fmax(distance, ground_label_distance(dir_x, dir_y, extents.width / 2,
+                                                            extents.height / 2));
+        double text_x = x + dir_x * distance - extents.width / 2;
+        double text_y = y + dir_y * distance - extents.height / 2;
         cairo_move_to(cr, text_x - extents.x_bearing, text_y - extents.y_bearing);
-        cairo_show_text(cr, text);
-        g_free(text);
+        cairo_show_text(cr, joint->name);
     }
 
     cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
     cairo_move_to(cr, 12, 22);
     cairo_show_text(cr, app->caption);
+}
+
+/* Room for any number written like `text`, which is overwritten: its width
+   with the font's widest digit in place of every digit. */
+static double number_width(cairo_t *cr, char *text)
+{
+    char digit[] = "0", widest_digit = '0';
+    for (char c = '1'; c <= '9'; c++) {
+        char other[] = {c, 0};
+        if (text_width(cr, other) > text_width(cr, digit))
+            digit[0] = widest_digit = c;
+    }
+    for (char *c = text; *c; c++)
+        if (g_ascii_isdigit(*c))
+            *c = widest_digit;
+    return text_width(cr, text);
+}
+
+/* Width of the widest coordinate the panel may have to show, for
+   coordinates from `low` to `high`: the longest is at one end of the range. */
+static double widest_coordinate(cairo_t *cr, double low, double high)
+{
+    char text[32];
+    format_coordinate(text, sizeof text, low);
+    double width = number_width(cr, text);
+    format_coordinate(text, sizeof text, high);
+    return fmax(width, number_width(cr, text));
+}
+
+/* Sizes the panel for the crank angle and for the coordinates the traced
+   point can take inside app->bounds. */
+static void measure_panel(App *app)
+{
+    cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cairo_t *cr = cairo_create(surface);
+    cairo_font_extents_t font;
+    Panel *panel = &app->panel;
+    char longest[32];
+
+    set_text_font(cr);
+    cairo_font_extents(cr, &font);
+    panel->ascent = font.ascent;
+    panel->height = ceil(2 * PANEL_PADDING + font.ascent + font.descent);
+
+    format_angle(longest, sizeof longest, -179.9 * G_PI / 180);
+    double row_width = text_width(cr, CRANK_HEADING) + PANEL_COLUMN_GAP + number_width(cr, longest);
+    if (app->trace) {
+        panel->number_width =
+            ceil(fmax(widest_coordinate(cr, app->bounds.min_x, app->bounds.max_x),
+                      widest_coordinate(cr, app->bounds.min_y, app->bounds.max_y)));
+        row_width = fmax(row_width, 2 * PANEL_DOT_RADIUS +
+                                        2 * (PANEL_COLUMN_GAP + panel->number_width));
+    }
+    panel->width = ceil(2 * PANEL_PADDING + row_width);
+
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+}
+
+static void show_text_ending_at(cairo_t *cr, const char *text, double right, double baseline)
+{
+    cairo_move_to(cr, right - text_width(cr, text), baseline);
+    cairo_show_text(cr, text);
+}
+
+/* The crank angle as it is now, in the bottom right corner of a widget of the
+   given size. While the traced point is dragged, a row above the angle gives
+   the point's coordinates too. */
+static void draw_panel(cairo_t *cr, const App *app, double width, double height)
+{
+    if (!app->kinematics)
+        return;
+
+    const Panel *panel = &app->panel;
+    gboolean point_row = app->drag == DRAG_TRACE_POINT;
+    double left = width - PANEL_INSET - panel->width;
+    double right = left + panel->width - PANEL_PADDING;
+    double bottom = height - PANEL_INSET;
+    double angle_top = bottom - panel->height;
+    double top = angle_top - (point_row ? PANEL_ROW : 0);
+    double baseline = round(angle_top + PANEL_PADDING + panel->ascent);
+    char text[32];
+
+    cairo_rectangle(cr, left + 0.5, top + 0.5, panel->width - 1, bottom - top - 1);
+    cairo_set_source_rgb(cr, 0.97, 0.97, 0.97);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgb(cr, 0.8, 0.8, 0.8);
+    cairo_set_line_width(cr, 1);
+    cairo_stroke(cr);
+
+    set_text_font(cr);
+    cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
+    cairo_move_to(cr, left + PANEL_PADDING, baseline);
+    cairo_show_text(cr, CRANK_HEADING);
+    cairo_set_source_rgb(cr, 0.1, 0.1, 0.1);
+    format_angle(text, sizeof text, kinematics_crank_angle(app->kinematics));
+    show_text_ending_at(cr, text, right, baseline);
+
+    if (point_row) {
+        /* Named by a dot like the one being dragged. */
+        Point point = trace_point(app->trace);
+        baseline -= PANEL_ROW;
+
+        cairo_arc(cr, left + PANEL_PADDING + PANEL_DOT_RADIUS, baseline - PANEL_DOT_RADIUS,
+                  PANEL_DOT_RADIUS, 0, 2 * G_PI);
+        set_trace_color(cr);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.1, 0.1, 0.1);
+        format_coordinate(text, sizeof text, point.x);
+        show_text_ending_at(cr, text, right - panel->number_width - PANEL_COLUMN_GAP, baseline);
+        format_coordinate(text, sizeof text, point.y);
+        show_text_ending_at(cr, text, right, baseline);
+    }
 }
 
 static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
@@ -299,31 +482,58 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
     draw_joints(cr, app, &view);
     draw_trace_point(cr, app, &view);
     draw_labels(cr, app, &view);
+    draw_panel(cr, app, gtk_widget_get_allocated_width(widget),
+               gtk_widget_get_allocated_height(widget));
     return TRUE;
 }
 
-static gboolean over_handle(const App *app, GtkWidget *widget, double x, double y)
+/* Whether a widget position is on the crank: near its line anywhere from the
+   pivot to the end, or in the wider circle around the end. */
+static gboolean over_crank(const App *app, GtkWidget *widget, double x, double y)
 {
-    const Joint *handle = crank_end(app);
-    if (!handle)
+    const Joint *end = crank_end(app);
+    if (!end)
         return FALSE;
     View view = widget_view(app, widget);
-    double handle_x, handle_y;
-    to_screen(&view, handle, &handle_x, &handle_y);
-    return hypot(x - handle_x, y - handle_y) <= GRAB_RADIUS;
+    double pivot_x, pivot_y, end_x, end_y;
+    to_screen(&view, crank_pivot(app), &pivot_x, &pivot_y);
+    to_screen(&view, end, &end_x, &end_y);
+    if (hypot(x - end_x, y - end_y) <= GRAB_RADIUS)
+        return TRUE;
+
+    double span_x = end_x - pivot_x, span_y = end_y - pivot_y;
+    double length_squared = span_x * span_x + span_y * span_y;
+    double along = 0;
+    if (length_squared > 0)
+        along = CLAMP(((x - pivot_x) * span_x + (y - pivot_y) * span_y) / length_squared, 0, 1);
+    return hypot(x - (pivot_x + along * span_x), y - (pivot_y + along * span_y)) <=
+           CRANK_GRAB_RADIUS;
 }
 
 /* Direction from the crank pivot to a widget position, as a crank angle.
-   Fails on top of the pivot, where there is no direction. */
-static gboolean pointer_angle(const App *app, GtkWidget *widget, double x, double y, double *angle)
+   Fails within `clearance` px of the pivot; on top of it there is no
+   direction at all. */
+static gboolean pointer_angle(const App *app, GtkWidget *widget, double x, double y,
+                              double clearance, double *angle)
 {
     View view = widget_view(app, widget);
     double pivot_x, pivot_y;
     to_screen(&view, crank_pivot(app), &pivot_x, &pivot_y);
-    if (hypot(x - pivot_x, y - pivot_y) < 1)
+    if (hypot(x - pivot_x, y - pivot_y) < fmax(clearance, 1))
         return FALSE;
     *angle = atan2(pivot_y - y, x - pivot_x);
     return TRUE;
+}
+
+/* Fixes where on the crank a drag holds it, so that the crank keeps the
+   angle it has now to the pointer. Leaves that pending while the pointer is
+   too close to the pivot. */
+static void take_crank_hold(App *app, GtkWidget *widget, double x, double y)
+{
+    double asked;
+    app->grab_pending = !pointer_angle(app, widget, x, y, PIVOT_CLEARANCE, &asked);
+    if (!app->grab_pending)
+        app->grab_offset = kinematics_crank_angle(app->kinematics) - asked;
 }
 
 static gboolean over_trace_point(const App *app, GtkWidget *widget, double x, double y)
@@ -357,7 +567,7 @@ static void update_cursor(const App *app, GtkWidget *widget, double x, double y)
     const char *name = NULL;
     if (app->drag != DRAG_NONE)
         name = "grabbing";
-    else if (over_trace_point(app, widget, x, y) || over_handle(app, widget, x, y))
+    else if (over_trace_point(app, widget, x, y) || over_crank(app, widget, x, y))
         name = "grab";
     GdkCursor *cursor = name ? gdk_cursor_new_from_name(gtk_widget_get_display(widget), name) : NULL;
     gdk_window_set_cursor(gtk_widget_get_window(widget), cursor);
@@ -393,12 +603,12 @@ static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpoint
         pointer_along(app, widget, event->x, event->y, &asked)) {
         app->drag = DRAG_TRACE_POINT;
         app->grab_offset = trace_along(app->trace) - asked;
-    } else if (over_handle(app, widget, event->x, event->y) &&
-               pointer_angle(app, widget, event->x, event->y, &asked)) {
+        gtk_widget_queue_draw(widget); /* the panel shows the point while it is held */
+    } else if (over_crank(app, widget, event->x, event->y)) {
         /* Taking hold of the crank takes it from the motor. */
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->run_button), FALSE);
         app->drag = DRAG_CRANK;
-        app->grab_offset = kinematics_crank_angle(app->kinematics) - asked;
+        take_crank_hold(app, widget, event->x, event->y);
     } else {
         return FALSE;
     }
@@ -414,6 +624,8 @@ static gboolean on_button_release(GtkWidget *widget, GdkEventButton *event, gpoi
 
     if (event->button != GDK_BUTTON_PRIMARY || app->drag == DRAG_NONE)
         return FALSE;
+    if (app->drag == DRAG_TRACE_POINT)
+        gtk_widget_queue_draw(widget); /* the panel stops showing the point */
     app->drag = DRAG_NONE;
     update_cursor(app, widget, event->x, event->y);
     return TRUE;
@@ -431,7 +643,9 @@ static gboolean on_motion(GtkWidget *widget, GdkEventMotion *event, gpointer use
     app->pointer_x = event->x;
     app->pointer_y = event->y;
     if (app->drag == DRAG_CRANK) {
-        if (pointer_angle(app, widget, event->x, event->y, &asked)) {
+        if (app->grab_pending) {
+            take_crank_hold(app, widget, event->x, event->y);
+        } else if (pointer_angle(app, widget, event->x, event->y, 0, &asked)) {
             /* Take the short way round to where the pointer asks the crank to be. */
             double target = asked + app->grab_offset;
             double delta = remainder(target - kinematics_crank_angle(app->kinematics), 2 * G_PI);
@@ -502,11 +716,10 @@ static char *make_caption(const App *app, const GError *undriven)
     if (app->linkage->units)
         g_string_append_printf(caption, "Coordinates in %s. ", app->linkage->units);
     if (app->kinematics && app->trace)
-        g_string_append_printf(caption, "Drag %s to turn the crank. The green point draws its path; "
-                                        "drag it along the coupler to reshape the path.",
-                               crank_end(app)->name);
+        g_string_append(caption, "Drag the orange crank to turn it. The green point draws its path; "
+                                 "drag it along the coupler to reshape the path.");
     else if (app->kinematics)
-        g_string_append_printf(caption, "Drag %s to turn the crank.", crank_end(app)->name);
+        g_string_append(caption, "Drag the orange crank to turn it.");
     else
         g_string_append_printf(caption, "Cannot be moved: %s.", undriven->message);
     return g_string_free(caption, FALSE);
@@ -533,6 +746,8 @@ int main(int argc, char **argv)
     app.kinematics = kinematics_new(app.linkage, &error);
     app.bounds = app.kinematics ? kinematics_reach(app.kinematics) : linkage_bounds(app.linkage);
     start_trace(&app);
+    if (app.kinematics)
+        measure_panel(&app);
     app.caption = make_caption(&app, error);
     g_clear_error(&error);
 
