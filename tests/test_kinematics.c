@@ -895,6 +895,166 @@ static void test_trace_closes_after_full_turn(void)
     linkage_free(linkage);
 }
 
+static void test_trace_clear_forgets_what_was_visited(void)
+{
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    Trace *trace = trace_coupler(linkage, kinematics);
+    const double degree = G_PI / 180;
+    double low, high;
+    guint count;
+
+    kinematics_turn_crank(kinematics, 20 * degree);
+    kinematics_turn_crank(kinematics, -30 * degree);
+    trace_path(trace, &count);
+    g_assert_cmpuint(count, >=, 121);
+
+    /* Nothing is left but where the point is now. */
+    double cleared_at = kinematics_crank_angle(kinematics);
+    trace_clear(trace, cleared_at);
+    const Point *path = trace_path(trace, &count);
+    g_assert_cmpuint(count, ==, 1);
+    assert_at_coupler_middle(linkage, path[0]);
+
+    /* Neither a moved point nor new lengths bring the old path back. */
+    trace_move(trace, 0.25);
+    path = trace_path(trace, &count);
+    g_assert_cmpuint(count, ==, 1);
+    assert_point(path[0], trace_point(trace).x, trace_point(trace).y);
+    g_assert_true(resize(linkage, kinematics, CD, kinematics_length(kinematics, CD) + 1));
+    g_assert_true(redraw_trace(trace, kinematics, &low, &high));
+    g_assert_cmpfloat(low, ==, cleared_at);
+    g_assert_cmpfloat(high, ==, cleared_at);
+    trace_path(trace, &count);
+    g_assert_cmpuint(count, ==, 1);
+
+    /* Ground that was old before is new again, and only it is drawn. */
+    kinematics_turn_crank(kinematics, 5 * degree);
+    path = trace_path(trace, &count);
+    g_assert_cmpuint(count, >=, 21);
+    g_assert_cmpuint(count, <=, 23);
+    assert_point(path[count - 1], trace_point(trace).x, trace_point(trace).y);
+
+    trace_free(trace);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+
+    /* A closed curve opens again, and is drawn as the crank goes round. */
+    linkage = load_text(CRANK_ROCKER);
+    kinematics = drive(linkage);
+    trace = trace_coupler(linkage, kinematics);
+    kinematics_turn_crank(kinematics, 3 * G_PI);
+    trace_clear(trace, kinematics_crank_angle(kinematics));
+    kinematics_turn_crank(kinematics, 90 * degree);
+    path = trace_path(trace, &count);
+    g_assert_cmpuint(count, >=, 361);
+    g_assert_cmpuint(count, <=, 363);
+    assert_at_coupler_middle(linkage, path[count - 1]);
+
+    trace_free(trace);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
+static void test_trace_snaps_to_ends(void)
+{
+    /* Within reach of an end, the end; elsewhere, where it was asked. */
+    g_assert_cmpfloat(trace_snap_to_ends(0.02, 0.03), ==, 0);
+    g_assert_cmpfloat(trace_snap_to_ends(0.98, 0.03), ==, 1);
+    g_assert_cmpfloat(trace_snap_to_ends(0, 0.03), ==, 0);
+    g_assert_cmpfloat(trace_snap_to_ends(1, 0.03), ==, 1);
+    g_assert_cmpfloat(trace_snap_to_ends(0.04, 0.03), ==, 0.04);
+    g_assert_cmpfloat(trace_snap_to_ends(0.96, 0.03), ==, 0.96);
+    g_assert_cmpfloat(trace_snap_to_ends(0.5, 0.03), ==, 0.5);
+    g_assert_cmpfloat(trace_snap_to_ends(0.02, 0), ==, 0.02);
+
+    /* A link so short that all of it is within reach keeps its middle half. */
+    g_assert_cmpfloat(trace_snap_to_ends(0.2, 3), ==, 0);
+    g_assert_cmpfloat(trace_snap_to_ends(0.3, 3), ==, 0.3);
+    g_assert_cmpfloat(trace_snap_to_ends(0.5, 3), ==, 0.5);
+    g_assert_cmpfloat(trace_snap_to_ends(0.7, 3), ==, 0.7);
+    g_assert_cmpfloat(trace_snap_to_ends(0.8, 3), ==, 1);
+
+    /* A point on an end is where the joint is, to the last bit, in every
+       pose. */
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    Trace *trace = trace_coupler(linkage, kinematics);
+
+    for (guint end = 0; end < 2; end++) {
+        const Joint *at = joint(linkage, end ? C : B);
+        trace_move(trace, end);
+        /* Down from the file's pose, then back up through it and beyond. */
+        for (int i = 0; i < (end ? 600 : 300); i++) {
+            kinematics_turn_crank(kinematics, (end ? 0.1 : -0.1) * G_PI / 180);
+            g_assert_cmpfloat(trace_point(trace).x, ==, at->x);
+            g_assert_cmpfloat(trace_point(trace).y, ==, at->y);
+        }
+        guint count;
+        const Point *path = trace_path(trace, &count);
+        const Point *newest = &path[end ? count - 1 : 0];
+        g_assert_cmpfloat(newest->x, ==, at->x);
+        g_assert_cmpfloat(newest->y, ==, at->y);
+    }
+
+    trace_free(trace);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
+/* Two points of one coupler, as the viewer traces them: one going over of
+   the crank angles visited redraws both paths. */
+static void test_trace_pair_is_redrawn_together(void)
+{
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    Trace *traces[2] = {
+        trace_new(linkage, B, C, 0.5, kinematics_crank_angle(kinematics)),
+        trace_new(linkage, B, C, 0.75, kinematics_crank_angle(kinematics)),
+    };
+    kinematics_watch(kinematics, record_both, traces);
+    const double degree = G_PI / 180;
+    double low[2], high[2];
+    guint count[2];
+
+    kinematics_turn_crank(kinematics, 20 * degree);
+    kinematics_turn_crank(kinematics, -30 * degree);
+    trace_move(traces[0], 0.1);
+
+    g_assert_true(resize(linkage, kinematics, BC, 60));
+    for (guint i = 0; i < 2; i++)
+        g_assert_true(trace_restart(traces[i], kinematics_crank_angle(kinematics), &low[i],
+                                    &high[i]));
+    g_assert_cmpfloat(low[0], ==, low[1]);
+    g_assert_cmpfloat(high[0], ==, high[1]);
+    kinematics_revisit(kinematics, low[0], high[0]);
+
+    /* Each path is its own point's, at the same crank angles as the other. */
+    const Point *near = trace_path(traces[0], &count[0]);
+    const Point *far = trace_path(traces[1], &count[1]);
+    g_assert_cmpuint(count[0], >=, 119);
+    g_assert_cmpuint(count[0], ==, count[1]);
+    for (guint i = 0; i < count[0]; i++) {
+        /* 0.1 and 0.75 of the way along a coupler 60 long. */
+        g_assert_cmpfloat_with_epsilon(hypot(far[i].x - near[i].x, far[i].y - near[i].y), 39, 1e-9);
+    }
+    g_assert_cmpfloat(hypot(near[0].x - near[count[0] - 1].x, near[0].y - near[count[0] - 1].y),
+                      >, 5);
+
+    /* Clearing one leaves the other. */
+    trace_clear(traces[0], kinematics_crank_angle(kinematics));
+    trace_path(traces[0], &count[0]);
+    g_assert_cmpuint(count[0], ==, 1);
+    guint kept;
+    trace_path(traces[1], &kept);
+    g_assert_cmpuint(kept, ==, count[1]);
+
+    trace_free(traces[0]);
+    trace_free(traces[1]);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
 #define FRAME 0.02 /* seconds */
 
 /* Runs the motor a frame at a time until the run ends, and returns how many
@@ -1027,6 +1187,10 @@ int main(int argc, char **argv)
     g_test_add_func("/trace/follows-moved-point", test_trace_follows_moved_point);
     g_test_add_func("/trace/is-redrawn-for-new-lengths", test_trace_is_redrawn_for_new_lengths);
     g_test_add_func("/trace/closes-after-full-turn", test_trace_closes_after_full_turn);
+    g_test_add_func("/trace/clear-forgets-what-was-visited",
+                    test_trace_clear_forgets_what_was_visited);
+    g_test_add_func("/trace/snaps-to-ends", test_trace_snaps_to_ends);
+    g_test_add_func("/trace/pair-is-redrawn-together", test_trace_pair_is_redrawn_together);
     g_test_add_func("/motor/runs-from-limit-to-limit", test_motor_runs_from_limit_to_limit);
     g_test_add_func("/motor/turns-back-when-started-at-limit", test_motor_turns_back_when_started_at_limit);
     g_test_add_func("/motor/carries-on-after-interruption", test_motor_carries_on_after_interruption);

@@ -19,12 +19,23 @@ void trace_free(Trace *trace);
 /* How far along its link the traced point sits, as given to trace_new. */
 double trace_along(const Trace *trace);
 
+/* Where a point asked to go `along` its link ends up when the link's ends
+   pull it in: on an end that is within `reach` of it, and otherwise where it
+   was asked. Both are fractions of the link's length. The reach is held to a
+   quarter of the link, so that a short link keeps a middle to put a point
+   on. */
+double trace_snap_to_ends(double along, double reach);
+
 /* Puts the traced point elsewhere along its link and redraws the path as
    the one that point takes over the crank angles visited so far. */
 void trace_move(Trace *trace, double along);
 
 /* Call after each move of the linkage, with the crank angle it is now at. */
 void trace_record(Trace *trace, double crank_angle);
+
+/* Forgets the path and the crank angles visited, as if the point had only
+   now been put on its link: the path starts again from the current pose. */
+void trace_clear(Trace *trace, double crank_angle);
 
 /* For when the linkage has been given other link lengths, which makes every
    pose on the path out of date: starts the path again from the current

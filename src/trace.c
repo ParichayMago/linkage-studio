@@ -35,8 +35,11 @@ static LinkPose current_pose(const Trace *trace)
 
 static Point point_on(const Trace *trace, LinkPose pose)
 {
-    Point point = {pose.a.x + (pose.b.x - pose.a.x) * trace->along,
-                   pose.a.y + (pose.b.y - pose.a.y) * trace->along};
+    /* Written so that a point at an end of the link is on the joint there
+       exactly, with no rounding. */
+    double along = trace->along;
+    Point point = {pose.a.x * (1 - along) + pose.b.x * along,
+                   pose.a.y * (1 - along) + pose.b.y * along};
     return point;
 }
 
@@ -53,6 +56,12 @@ static void start_path(Trace *trace, double crank_angle)
     trace->low = trace->high = crank_angle;
 }
 
+void trace_clear(Trace *trace, double crank_angle)
+{
+    trace->visited_low = trace->visited_high = crank_angle;
+    start_path(trace, crank_angle);
+}
+
 Trace *trace_new(const Linkage *linkage, guint a, guint b, double along, double crank_angle)
 {
     Trace *trace = g_new0(Trace, 1);
@@ -62,8 +71,7 @@ Trace *trace_new(const Linkage *linkage, guint a, guint b, double along, double 
     trace->along = along;
     trace->poses = g_array_new(FALSE, FALSE, sizeof(LinkPose));
     trace->path = g_array_new(FALSE, FALSE, sizeof(Point));
-    trace->visited_low = trace->visited_high = crank_angle;
-    start_path(trace, crank_angle);
+    trace_clear(trace, crank_angle);
     return trace;
 }
 
@@ -96,6 +104,16 @@ void trace_free(Trace *trace)
 double trace_along(const Trace *trace)
 {
     return trace->along;
+}
+
+double trace_snap_to_ends(double along, double reach)
+{
+    reach = fmin(reach, 0.25);
+    if (along <= reach)
+        return 0;
+    if (along >= 1 - reach)
+        return 1;
+    return along;
 }
 
 void trace_move(Trace *trace, double along)
