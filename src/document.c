@@ -16,8 +16,21 @@ static SavedTraces *new_saved_traces(void)
 {
     SavedTraces *saved = g_new0(SavedTraces, 1);
     saved->points = g_array_new(FALSE, FALSE, sizeof(SavedPoint));
+    saved->curves = g_array_new(FALSE, FALSE, sizeof(SavedPoint));
     g_array_set_clear_func(saved->points, clear_point);
+    g_array_set_clear_func(saved->curves, clear_point);
     return saved;
+}
+
+/* What a trace holds of its point, with a copy of the colour name. */
+static SavedPoint save_point(const Trace *trace, const char *color)
+{
+    guint length;
+    const Point *path = trace_path(trace, &length);
+    SavedPoint point = {trace_along(trace), g_strdup(color),
+                        g_array_sized_new(FALSE, FALSE, sizeof(Point), length)};
+    g_array_append_vals(point.path, path, length);
+    return point;
 }
 
 SavedTraces *saved_traces_new(Trace *const *traces, const char *const *colors, guint count,
@@ -39,14 +52,16 @@ SavedTraces *saved_traces_new(Trace *const *traces, const char *const *colors, g
     saved->visited_low = angles.visited_low;
     saved->visited_high = angles.visited_high;
     for (guint i = 0; i < count; i++) {
-        guint length;
-        const Point *path = trace_path(traces[i], &length);
-        SavedPoint point = {trace_along(traces[i]), g_strdup(colors[i]),
-                            g_array_sized_new(FALSE, FALSE, sizeof(Point), length)};
-        g_array_append_vals(point.path, path, length);
+        SavedPoint point = save_point(traces[i], colors[i]);
         g_array_append_val(saved->points, point);
     }
     return saved;
+}
+
+void saved_traces_add_curve(SavedTraces *saved, const Trace *curve)
+{
+    SavedPoint point = save_point(curve, NULL);
+    g_array_append_val(saved->curves, point);
 }
 
 void saved_traces_free(SavedTraces *saved)
@@ -54,6 +69,7 @@ void saved_traces_free(SavedTraces *saved)
     if (!saved)
         return;
     g_array_free(saved->points, TRUE);
+    g_array_free(saved->curves, TRUE);
     g_free(saved);
 }
 
@@ -101,6 +117,32 @@ static gboolean read_angles(const JsonValue *pair, double *low, double *high)
     return TRUE;
 }
 
+/* Reads how far along the link a traced point or a curve is. */
+static gboolean read_along(const JsonValue *item, double *along)
+{
+    return read_number(json_member(item, "along"), along) && *along >= 0 && *along <= 1;
+}
+
+/* Reads the curves dropped on the link, which a file need not have. */
+static gboolean read_curves(const JsonValue *curves, GArray *saved, GError **error)
+{
+    if (!curves)
+        return TRUE;
+    if (curves->type != JSON_ARRAY) {
+        set_error(error, "\"curves\" in \"traces\" must be an array of dropped curves");
+        return FALSE;
+    }
+    for (guint i = 0; i < curves->items->len; i++) {
+        SavedPoint curve = {0};
+        if (!read_along(g_ptr_array_index(curves->items, i), &curve.along)) {
+            set_error(error, "dropped curve %u must give \"along\", from 0 to 1", i + 1);
+            return FALSE;
+        }
+        g_array_append_val(saved, curve);
+    }
+    return TRUE;
+}
+
 static SavedTraces *read_traces(const JsonValue *traces, GError **error)
 {
     SavedTraces *saved = new_saved_traces();
@@ -127,8 +169,7 @@ static SavedTraces *read_traces(const JsonValue *traces, GError **error)
             const JsonValue *color = json_member(item, "color");
             SavedPoint point = {0};
 
-            if (!read_number(json_member(item, "along"), &point.along) || point.along < 0 ||
-                point.along > 1) {
+            if (!read_along(item, &point.along)) {
                 set_error(error, "traced point %u must give \"along\", from 0 to 1", i + 1);
                 break;
             }
@@ -139,7 +180,8 @@ static SavedTraces *read_traces(const JsonValue *traces, GError **error)
             point.color = g_strdup(color->string);
             g_array_append_val(saved->points, point);
         }
-        if (saved->points->len == points->items->len) {
+        if (saved->points->len == points->items->len &&
+            read_curves(json_member(traces, "curves"), saved->curves, error)) {
             saved->crank *= DEGREE;
             return saved;
         }
@@ -175,6 +217,18 @@ static JsonValue *angles_to_json(double low, double high)
     return pair;
 }
 
+static JsonValue *path_to_json(const GArray *path)
+{
+    JsonValue *pairs = json_new(JSON_ARRAY);
+    for (guint i = 0; path && i < path->len; i++) {
+        const Point *at = &g_array_index(path, Point, i);
+        JsonValue *pair = json_append(pairs, json_new(JSON_ARRAY));
+        json_append(pair, json_new_number(at->x));
+        json_append(pair, json_new_number(at->y));
+    }
+    return pairs;
+}
+
 static JsonValue *traces_to_json(const SavedTraces *saved)
 {
     JsonValue *traces = json_new(JSON_OBJECT);
@@ -195,12 +249,16 @@ static JsonValue *traces_to_json(const SavedTraces *saved)
 
         json_set(item, "along", json_new_number(point->along));
         json_set(item, "color", json_new_string(point->color));
-        JsonValue *path = json_set(item, "path", json_new(JSON_ARRAY));
-        for (guint j = 0; point->path && j < point->path->len; j++) {
-            const Point *at = &g_array_index(point->path, Point, j);
-            JsonValue *pair = json_append(path, json_new(JSON_ARRAY));
-            json_append(pair, json_new_number(at->x));
-            json_append(pair, json_new_number(at->y));
+        json_set(item, "path", path_to_json(point->path));
+    }
+    if (saved->curves->len) {
+        JsonValue *curves = json_set(traces, "curves", json_new(JSON_ARRAY));
+        for (guint i = 0; i < saved->curves->len; i++) {
+            const SavedPoint *curve = &g_array_index(saved->curves, SavedPoint, i);
+            JsonValue *item = json_append(curves, json_new(JSON_OBJECT));
+
+            json_set(item, "along", json_new_number(curve->along));
+            json_set(item, "path", path_to_json(curve->path));
         }
     }
     return traces;

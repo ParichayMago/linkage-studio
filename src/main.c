@@ -49,6 +49,8 @@ static const struct {
 /* Key of the palette index a swatch widget shows, kept on the widget. */
 #define SWATCH_COLOR "linkage-swatch-color"
 #define TRACE_DOT_RADIUS 5.5
+#define TRACE_PATH_WIDTH 2.5    /* px across the traced point's path */
+#define DROPPED_CURVE_WIDTH 1.5 /* px across a curve dropped on the coupler */
 /* px around a traced point that start a drag of it. Smaller than
    GRAB_RADIUS, so that with the point parked on the crank end a press on the
    dot moves the point and a press just outside it still turns the crank. */
@@ -109,6 +111,9 @@ typedef struct {
     Linkage *linkage;
     Kinematics *kinematics; /* NULL when the linkage cannot be driven */
     Trace *trace;           /* NULL when there is no coupler to trace */
+    /* Trace: the curves dropped on the coupler, each the path of a spot on
+       it that has no dot to move it by. NULL when there is no trace. */
+    GPtrArray *curves;
     guint color;            /* the traced point's colour, as an index into PALETTE */
     GtkWidget *color_swatch; /* the dot on the colour menu button */
     GtkWidget *color_items[PALETTE_COUNT]; /* the items of the colour menu */
@@ -238,24 +243,32 @@ static void set_trace_color(cairo_t *cr, const App *app)
     set_palette_color(cr, app->color);
 }
 
-/* The path the traced point has covered so far. */
-static void draw_trace_path(cairo_t *cr, const App *app, const View *view)
+static void draw_path(cairo_t *cr, const View *view, const Trace *trace, double line_width)
 {
-    if (!app->trace)
-        return;
-
     guint count;
-    const Point *path = trace_path(app->trace, &count);
+    const Point *path = trace_path(trace, &count);
 
-    cairo_set_line_width(cr, 2.5);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    set_trace_color(cr, app);
+    cairo_set_line_width(cr, line_width);
     for (guint i = 0; i < count; i++) {
         double x, y;
         point_to_screen(view, path[i], &x, &y);
         cairo_line_to(cr, x, y);
     }
     cairo_stroke(cr);
+}
+
+/* The path the traced point has covered so far, over the thinner ones of the
+   curves dropped on the coupler. */
+static void draw_trace_paths(cairo_t *cr, const App *app, const View *view)
+{
+    if (!app->trace)
+        return;
+
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    set_trace_color(cr, app);
+    for (guint i = 0; i < app->curves->len; i++)
+        draw_path(cr, view, g_ptr_array_index(app->curves, i), DROPPED_CURVE_WIDTH);
+    draw_path(cr, view, app->trace, TRACE_PATH_WIDTH);
 }
 
 static void draw_trace_point(cairo_t *cr, const App *app, const View *view)
@@ -576,7 +589,7 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
     cairo_paint(cr);
 
     draw_links(cr, app, &view);
-    draw_trace_path(cr, app, &view);
+    draw_trace_paths(cr, app, &view);
     draw_joints(cr, app, &view);
     draw_trace_point(cr, app, &view);
     draw_labels(cr, app, &view);
@@ -705,7 +718,7 @@ static void update_cursor(const App *app, GtkWidget *widget, double x, double y)
             name = "grab";
             break;
         case TARGET_COUPLER:
-            name = "pointer"; /* a press here brings the point over */
+            name = "pointer"; /* a press here drops a curve */
             break;
         case TARGET_NONE:
             break;
@@ -734,10 +747,22 @@ static void slide_trace_point(App *app, GtkWidget *widget)
     }
 }
 
+/* Drops a curve on the coupler, `along` it: the path that spot takes over
+   the crank angles the traced point has been through, which grows as the
+   point's does from here on. A spot that has a curve gets no second one. */
+static void drop_curve(App *app, double along)
+{
+    for (guint i = 0; i < app->curves->len; i++)
+        if (trace_along(g_ptr_array_index(app->curves, i)) == along)
+            return;
+    g_ptr_array_add(app->curves, trace_copy(app->trace, along));
+    gtk_widget_queue_draw(app->area);
+}
+
 static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpointer user_data)
 {
     App *app = user_data;
-    double asked = 0;
+    double asked = 0, length = 1;
 
     /* A press on the drawing is done with typing lengths. */
     gtk_widget_grab_focus(widget);
@@ -745,30 +770,31 @@ static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpoint
         app->drag != DRAG_NONE)
         return FALSE;
 
-    Target target = target_at(app, widget, event->x, event->y);
-    if (target == TARGET_NONE)
+    switch (target_at(app, widget, event->x, event->y)) {
+    case TARGET_NONE:
         return FALSE;
-    app->pointer_x = event->x;
-    app->pointer_y = event->y;
-    if (target == TARGET_CRANK) {
+    case TARGET_COUPLER:
+        /* The bare coupler: a curve lands at the press, snapped as a
+           dragged point is, and the point stays where it is. target_at
+           finds the coupler only where pointer_along can measure it. */
+        pointer_along(app, widget, event->x, event->y, &asked, &length);
+        drop_curve(app, trace_snap_to_ends(CLAMP(asked, 0, 1), SNAP_DISTANCE / length));
+        return TRUE;
+    case TARGET_CRANK:
         /* Taking hold of the crank takes it from the motor. */
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->run_button), FALSE);
         app->drag = DRAG_CRANK;
         take_crank_hold(app, widget, event->x, event->y);
-    } else {
-        /* Works wherever target_at finds the traced point or the coupler. */
+        break;
+    case TARGET_TRACE_POINT:
         pointer_along(app, widget, event->x, event->y, &asked, NULL);
         app->drag = DRAG_TRACE_POINT;
-        if (target == TARGET_TRACE_POINT) {
-            app->grab_offset = trace_along(app->trace) - asked;
-        } else {
-            /* The bare coupler: the point comes over to the press, and is
-               held there. */
-            app->grab_offset = 0;
-            slide_trace_point(app, widget);
-        }
+        app->grab_offset = trace_along(app->trace) - asked;
         gtk_widget_queue_draw(widget); /* the panel shows the point while it is held */
+        break;
     }
+    app->pointer_x = event->x;
+    app->pointer_y = event->y;
     update_cursor(app, widget, event->x, event->y);
     return TRUE;
 }
@@ -850,12 +876,13 @@ static void on_run_toggled(GtkToggleButton *button, gpointer user_data)
     }
 }
 
-static void on_clear_path(GtkButton *button, gpointer user_data)
+static void on_clear_paths(GtkButton *button, gpointer user_data)
 {
     App *app = user_data;
     (void)button;
 
     trace_clear(app->trace, kinematics_crank_angle(app->kinematics));
+    g_ptr_array_set_size(app->curves, 0);
     gtk_widget_queue_draw(app->area);
 }
 
@@ -1064,10 +1091,15 @@ static void linkage_resized(App *app)
     app->bounds = kinematics_reach(app->kinematics);
     measure_panel(app);
     if (app->trace) {
-        /* The path is the new linkage's, over the crank angles visited
-           before that it can still be turned to. */
-        double low, high;
-        if (trace_restart(app->trace, kinematics_crank_angle(app->kinematics), &low, &high))
+        /* The paths are the new linkage's, over the crank angles visited
+           before that it can still be turned to. The curves have been
+           through the same angles as the point, so they ask for the same
+           ones. */
+        double angle = kinematics_crank_angle(app->kinematics), low, high;
+        gboolean revisit = trace_restart(app->trace, angle, &low, &high);
+        for (guint i = 0; i < app->curves->len; i++)
+            trace_restart(g_ptr_array_index(app->curves, i), angle, &low, &high);
+        if (revisit)
             kinematics_revisit(app->kinematics, low, high);
     }
     gtk_widget_queue_draw(app->area);
@@ -1262,6 +1294,8 @@ static void on_pose(double crank_angle, gpointer user_data)
 {
     App *app = user_data;
     trace_record(app->trace, crank_angle);
+    for (guint i = 0; i < app->curves->len; i++)
+        trace_record(g_ptr_array_index(app->curves, i), crank_angle);
 }
 
 /* Starts tracing a point of the coupler, when the linkage has one. */
@@ -1272,6 +1306,7 @@ static void start_trace(App *app)
     app->trace = trace_new(app->linkage, app->coupler.a, app->coupler.b, TRACE_START,
                            kinematics_crank_angle(app->kinematics));
     app->color = 0;
+    app->curves = g_ptr_array_new_with_free_func((GDestroyNotify)trace_free);
     kinematics_watch(app->kinematics, on_pose, app);
 }
 
@@ -1282,8 +1317,8 @@ static char *make_caption(const App *app, const GError *undriven)
         g_string_append_printf(caption, "Coordinates in %s. ", app->linkage->units);
     if (app->kinematics && app->trace)
         g_string_append(caption, "Drag the orange crank to turn it. The point on the coupler "
-                                 "draws its path; drag it along the coupler, or press the "
-                                 "coupler to bring it there.");
+                                 "draws its path; drag it along the coupler. Click the "
+                                 "coupler anywhere else to drop a curve there.");
     else if (app->kinematics)
         g_string_append(caption, "Drag the orange crank to turn it.");
     else
@@ -1305,10 +1340,12 @@ static GtkWidget *make_toolbar(App *app)
     gtk_widget_set_valign(app->run_button, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(bar), app->run_button, FALSE, FALSE, 0);
     if (app->trace) {
-        GtkWidget *clear_button = gtk_button_new_with_mnemonic("_Clear path");
-        gtk_widget_set_tooltip_text(clear_button, "Forget the curve drawn so far; "
-                                                  "it starts again from where the crank is now");
-        g_signal_connect(clear_button, "clicked", G_CALLBACK(on_clear_path), app);
+        GtkWidget *clear_button = gtk_button_new_with_mnemonic("_Clear paths");
+        gtk_widget_set_tooltip_text(clear_button,
+                                    "Forget the curves drawn so far: the point's starts again "
+                                    "from where the crank is now, and the ones dropped on the "
+                                    "coupler are gone");
+        g_signal_connect(clear_button, "clicked", G_CALLBACK(on_clear_paths), app);
         gtk_widget_set_valign(clear_button, GTK_ALIGN_START);
         gtk_box_pack_start(GTK_BOX(bar), clear_button, FALSE, FALSE, 0);
         GtkWidget *color_menu = make_color_menu(app);
@@ -1347,6 +1384,7 @@ static void close_linkage(App *app)
     g_clear_pointer(&app->caption, g_free);
     g_clear_pointer(&app->problem, g_free);
     g_clear_pointer(&app->motor, motor_free);
+    g_clear_pointer(&app->curves, g_ptr_array_unref);
     g_clear_pointer(&app->trace, trace_free);
     g_clear_pointer(&app->kinematics, kinematics_free);
     g_clear_pointer(&app->linkage, linkage_free);
@@ -1389,8 +1427,8 @@ static gboolean read_color(const SavedTraces *saved, guint *color, GError **erro
 }
 
 /* Shows the linkage in a file in place of the one on show, with the point
-   traced on it and its path if the file has them. Changes nothing when the
-   file will not do. */
+   traced on it, its path and the curves dropped on the coupler if the file
+   has them. Changes nothing when the file will not do. */
 static gboolean open_linkage(App *app, const char *path, GError **error)
 {
     SavedTraces *saved;
@@ -1417,6 +1455,8 @@ static gboolean open_linkage(App *app, const char *path, GError **error)
         g_array_set_size(saved->points, 1);
         saved_traces_restore(saved, &app->trace, app->kinematics);
         app->color = color;
+        for (guint i = 0; i < saved->curves->len; i++)
+            drop_curve(app, g_array_index(saved->curves, SavedPoint, i).along);
     }
     saved_traces_free(saved);
     app->caption = make_caption(app, undriven);
@@ -1516,6 +1556,8 @@ static gboolean save_linkage(App *app, const char *path, GError **error)
         char *name = g_ascii_strdown(PALETTE[app->color].name, -1);
         saved = saved_traces_new(&app->trace, (const char *const *)&name, 1,
                                  kinematics_crank_angle(app->kinematics));
+        for (guint i = 0; i < app->curves->len; i++)
+            saved_traces_add_curve(saved, g_ptr_array_index(app->curves, i));
         g_free(name);
     }
     gboolean done = document_save(path, app->linkage, saved, error);

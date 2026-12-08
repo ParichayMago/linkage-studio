@@ -128,6 +128,16 @@ double trace_snap_to_ends(double along, double reach)
     return along;
 }
 
+Trace *trace_copy(const Trace *trace, double along)
+{
+    Trace *copy = g_new(Trace, 1);
+    *copy = *trace;
+    copy->poses = g_array_copy(trace->poses);
+    copy->path = g_array_copy(trace->path);
+    trace_move(copy, along);
+    return copy;
+}
+
 void trace_move(Trace *trace, double along)
 {
     trace->along = along;

@@ -16,6 +16,11 @@ typedef struct Trace Trace;
 Trace *trace_new(const Linkage *linkage, guint a, guint b, double along, double crank_angle);
 void trace_free(Trace *trace);
 
+/* Another point of the same link, `along` it, that has been everywhere
+   `trace` has: its path is the one that point takes over the crank angles
+   visited so far, and it is recorded and moved on its own from here on. */
+Trace *trace_copy(const Trace *trace, double along);
+
 /* How far along its link the traced point sits, as given to trace_new. */
 double trace_along(const Trace *trace);
 

@@ -5,7 +5,8 @@
 
 /*
  * A linkage file as the viewer saves one: the linkage in the pose it is in,
- * and the points traced on it with the paths they have drawn.
+ * and the points traced on it with the paths they have drawn, and the
+ * curves dropped on it.
  *
  * The paths are in the file for other programs to draw. They are not read
  * back. What is read is the crank angles they cover, and the paths are drawn
@@ -16,7 +17,7 @@
 /* A traced point as a file keeps it. */
 typedef struct {
     double along; /* how far along its link it sits, as given to trace_new */
-    char *color;  /* the viewer's name for its colour */
+    char *color;  /* the viewer's name for its colour; NULL for a curve, which has none */
     GArray *path; /* Point; NULL in what a file gave */
 } SavedPoint;
 
@@ -25,6 +26,7 @@ typedef struct {
    matters: a file counts them from wherever it likes. */
 typedef struct {
     GArray *points;                   /* SavedPoint */
+    GArray *curves;                   /* SavedPoint: the curves dropped on the link */
     double crank;                     /* where the crank is in the file's pose */
     double drawn_low, drawn_high;     /* the angles the paths cover */
     double visited_low, visited_high; /* the angles the crank has visited */
@@ -36,9 +38,14 @@ SavedTraces *saved_traces_new(Trace *const *traces, const char *const *colors, g
                               double crank_angle);
 void saved_traces_free(SavedTraces *saved);
 
+/* Adds a curve dropped on the link: the path of a point of it that is not
+   one of the traced points, over the same crank angles as theirs. */
+void saved_traces_add_curve(SavedTraces *saved, const Trace *curve);
+
 /* Makes traces like the saved ones. There must be as many as were saved,
    just made at the pose the linkage is in, and the watcher of `kinematics`
-   must record every pose in each of them. */
+   must record every pose in each of them. The curves are not made: each is
+   then a trace_copy of one of these. */
 void saved_traces_restore(const SavedTraces *saved, Trace *const *traces, Kinematics *kinematics);
 
 /* Reads a linkage file, and sets `traces` to what it has of them: NULL when

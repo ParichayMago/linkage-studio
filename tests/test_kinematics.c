@@ -728,6 +728,89 @@ static void test_trace_follows_moved_point(void)
     linkage_free(linkage);
 }
 
+/* Records in each of an array of traces that ends with NULL. */
+static void record_each(double crank_angle, gpointer user_data)
+{
+    for (Trace **trace = user_data; *trace; trace++)
+        trace_record(*trace, crank_angle);
+}
+
+static void assert_same_path(const Trace *trace, const Trace *other)
+{
+    guint count, other_count;
+    const Point *path = trace_path(trace, &count);
+    const Point *other_path = trace_path(other, &other_count);
+    g_assert_cmpuint(count, ==, other_count);
+    for (guint i = 0; i < count; i++) {
+        g_assert_cmpfloat(path[i].x, ==, other_path[i].x);
+        g_assert_cmpfloat(path[i].y, ==, other_path[i].y);
+    }
+}
+
+/* A copy is the trace of another point of the link, as if that point had
+   been traced all along. */
+static void test_trace_copy_has_been_everywhere(void)
+{
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    /* The first gets copied; the second is where the copy goes, from the
+       start. */
+    Trace *traces[4] = {
+        trace_new(linkage, B, C, 0.5, kinematics_crank_angle(kinematics)),
+        trace_new(linkage, B, C, 0.25, kinematics_crank_angle(kinematics)),
+        NULL,
+        NULL,
+    };
+    const double degree = G_PI / 180;
+    guint count, before;
+
+    kinematics_watch(kinematics, record_each, traces);
+    kinematics_turn_crank(kinematics, 10 * degree);
+    kinematics_turn_crank(kinematics, -25 * degree);
+    trace_path(traces[0], &before);
+
+    Trace *copy = traces[2] = trace_copy(traces[0], 0.25);
+    g_assert_cmpfloat(trace_along(copy), ==, 0.25);
+    assert_same_path(copy, traces[1]);
+    assert_point(trace_point(copy), trace_point(traces[1]).x, trace_point(traces[1]).y);
+
+    /* The one copied is as it was. */
+    g_assert_cmpfloat(trace_along(traces[0]), ==, 0.5);
+    const Point *path = trace_path(traces[0], &count);
+    g_assert_cmpuint(count, ==, before);
+    assert_at_coupler_middle(linkage, path[0]);
+
+    /* From here on the copy is recorded like any other: old ground adds
+       nothing, and new ground at either end does. */
+    kinematics_turn_crank(kinematics, 10 * degree);
+    trace_path(copy, &count);
+    g_assert_cmpuint(count, ==, before);
+    kinematics_turn_crank(kinematics, 40 * degree);
+    kinematics_turn_crank(kinematics, -60 * degree);
+    trace_path(copy, &count);
+    g_assert_cmpuint(count, >=, before + 60);
+    assert_same_path(copy, traces[1]);
+    TraceAngles angles = trace_angles(copy), other = trace_angles(traces[1]);
+    g_assert_cmpfloat(angles.low, ==, other.low);
+    g_assert_cmpfloat(angles.high, ==, other.high);
+    g_assert_cmpfloat(angles.visited_low, ==, other.visited_low);
+    g_assert_cmpfloat(angles.visited_high, ==, other.visited_high);
+
+    /* The two are moved, cleared and freed apart. */
+    trace_move(copy, 0.75);
+    path = trace_path(traces[0], &count);
+    assert_at_coupler_middle(linkage, path[0]);
+    trace_clear(traces[0], kinematics_crank_angle(kinematics));
+    trace_free(traces[0]);
+    trace_move(copy, 0.25);
+    assert_same_path(copy, traces[1]);
+
+    trace_free(copy);
+    trace_free(traces[1]);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
 /* What the viewer does after a change of lengths. Returns whether the crank
    is among the angles visited, and sets `low` and `high` to them if so. */
 static gboolean redraw_trace(Trace *trace, Kinematics *kinematics, double *low, double *high)
@@ -1463,6 +1546,92 @@ static void test_document_closed_path_and_no_traces(void)
     linkage_free(loaded);
 }
 
+/* The curves dropped on the coupler go into the file beside the traced
+   point, each with where it is and its path. */
+static void test_document_keeps_dropped_curves(void)
+{
+    static const char *const color = "red";
+    Linkage *linkage = load(FOUR_BAR);
+    Kinematics *kinematics = drive(linkage);
+    Trace *trace = trace_coupler(linkage, kinematics);
+    kinematics_turn_crank(kinematics, 20 * G_PI / 180);
+    Trace *curves[2] = {trace_copy(trace, 0.125), trace_copy(trace, 1)};
+
+    SavedTraces *saved = saved_traces_new(&trace, &color, 1, kinematics_crank_angle(kinematics));
+    g_assert_cmpuint(saved->curves->len, ==, 0);
+    for (guint i = 0; i < 2; i++)
+        saved_traces_add_curve(saved, curves[i]);
+
+    GError *error = NULL;
+    char *path = temporary_path();
+    g_assert_true(document_save(path, linkage, saved, &error));
+    g_assert_no_error(error);
+
+    /* What is read back is where each curve is: its path is drawn again. */
+    SavedTraces *read;
+    Linkage *loaded = document_load(path, &read, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(read);
+    g_assert_cmpuint(read->points->len, ==, 1);
+    g_assert_cmpstr(g_array_index(read->points, SavedPoint, 0).color, ==, color);
+    g_assert_cmpuint(read->curves->len, ==, 2);
+    for (guint i = 0; i < 2; i++) {
+        const SavedPoint *curve = &g_array_index(read->curves, SavedPoint, i);
+        g_assert_cmpfloat(curve->along, ==, trace_along(curves[i]));
+        g_assert_null(curve->color);
+        g_assert_null(curve->path);
+    }
+
+    /* The file has the paths, for other programs to draw. */
+    JsonValue *root = json_parse_file(path, &error);
+    g_assert_no_error(error);
+    const JsonValue *written = json_member(json_member(root, "traces"), "curves");
+    g_assert_nonnull(written);
+    g_assert_cmpuint(written->items->len, ==, 2);
+    for (guint i = 0; i < 2; i++) {
+        const JsonValue *item = g_ptr_array_index(written->items, i);
+        const JsonValue *pairs = json_member(item, "path");
+        guint count;
+        const Point *drawn = trace_path(curves[i], &count);
+        g_assert_null(json_member(item, "color"));
+        g_assert_nonnull(pairs);
+        g_assert_cmpuint(pairs->items->len, ==, count);
+        g_assert_cmpuint(count, >=, 21);
+        const JsonValue *last = g_ptr_array_index(pairs->items, count - 1);
+        const JsonValue *x = g_ptr_array_index(last->items, 0), *y = g_ptr_array_index(last->items, 1);
+        g_assert_cmpfloat(x->number, ==, drawn[count - 1].x);
+        g_assert_cmpfloat(y->number, ==, drawn[count - 1].y);
+    }
+    json_free(root);
+    saved_traces_free(read);
+    saved_traces_free(saved);
+    linkage_free(loaded);
+
+    /* With none dropped, the file says nothing of curves. */
+    saved = saved_traces_new(&trace, &color, 1, kinematics_crank_angle(kinematics));
+    g_assert_true(document_save(path, linkage, saved, &error));
+    g_assert_no_error(error);
+    root = json_parse_file(path, &error);
+    g_assert_no_error(error);
+    g_assert_nonnull(json_member(root, "traces"));
+    g_assert_null(json_member(json_member(root, "traces"), "curves"));
+    json_free(root);
+    loaded = document_load(path, &read, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(read->curves->len, ==, 0);
+    saved_traces_free(read);
+    saved_traces_free(saved);
+    linkage_free(loaded);
+
+    g_unlink(path);
+    g_free(path);
+    for (guint i = 0; i < 2; i++)
+        trace_free(curves[i]);
+    trace_free(trace);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
 static void test_document_rejects_bad_traces(void)
 {
     static const char *const bad[] = {
@@ -1480,6 +1649,13 @@ static void test_document_rejects_bad_traces(void)
         " \"points\": [{\"along\": 1.5, \"color\": \"red\"}]}",
         "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0, 20], \"points\": [{\"along\": 0.5}]}",
         "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0, 20], \"points\": [7]}",
+        "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0, 20],"
+        " \"points\": [{\"along\": 0.5, \"color\": \"red\"}], \"curves\": 7}",
+        "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0, 20],"
+        " \"points\": [{\"along\": 0.5, \"color\": \"red\"}], \"curves\": [{}]}",
+        "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [0, 20],"
+        " \"points\": [{\"along\": 0.5, \"color\": \"red\"}],"
+        " \"curves\": [{\"along\": 0.25}, {\"along\": -0.1}]}",
     };
     char *path = temporary_path();
 
@@ -1489,7 +1665,8 @@ static void test_document_rejects_bad_traces(void)
         char *text = g_strdup_printf(
             "{\"joints\": {\"A\": [0, 0], \"B\": [15, 20]}, \"traces\": %s}",
             good ? "{\"crank\": 10, \"drawn\": [0, 20], \"visited\": [-5, 20],"
-                   " \"points\": [{\"along\": 0.5, \"color\": \"red\"}]}"
+                   " \"points\": [{\"along\": 0.5, \"color\": \"red\"}],"
+                   " \"curves\": [{\"along\": 0.25}]}"
                  : bad[i]);
         GError *error = NULL;
         SavedTraces *read = NULL;
@@ -1502,6 +1679,8 @@ static void test_document_rejects_bad_traces(void)
             g_assert_cmpfloat_with_epsilon(read->visited_low - read->crank, -15 * G_PI / 180,
                                            1e-12);
             g_assert_null(g_array_index(read->points, SavedPoint, 0).path);
+            g_assert_cmpuint(read->curves->len, ==, 1);
+            g_assert_cmpfloat(g_array_index(read->curves, SavedPoint, 0).along, ==, 0.25);
         } else {
             g_assert_null(linkage);
             g_assert_null(read);
@@ -1653,6 +1832,7 @@ int main(int argc, char **argv)
                     test_trace_clear_forgets_what_was_visited);
     g_test_add_func("/trace/snaps-to-ends", test_trace_snaps_to_ends);
     g_test_add_func("/trace/pair-is-redrawn-together", test_trace_pair_is_redrawn_together);
+    g_test_add_func("/trace/copy-has-been-everywhere", test_trace_copy_has_been_everywhere);
     g_test_add_func("/document/json-writes-what-it-reads", test_json_writes_what_it_reads);
     g_test_add_func("/document/brings-back-linkage-and-paths",
                     test_document_brings_back_linkage_and_paths);
@@ -1660,6 +1840,7 @@ int main(int argc, char **argv)
                     test_document_keeps_what_was_visited_out_of_reach);
     g_test_add_func("/document/keeps-side-at-a-limit", test_document_keeps_side_at_a_limit);
     g_test_add_func("/document/closed-path-and-no-traces", test_document_closed_path_and_no_traces);
+    g_test_add_func("/document/keeps-dropped-curves", test_document_keeps_dropped_curves);
     g_test_add_func("/document/rejects-bad-traces", test_document_rejects_bad_traces);
     g_test_add_func("/motor/runs-from-limit-to-limit", test_motor_runs_from_limit_to_limit);
     g_test_add_func("/motor/turns-back-when-started-at-limit", test_motor_turns_back_when_started_at_limit);

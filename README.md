@@ -12,16 +12,16 @@ A point on the coupler (the link from the crank end to the next moving joint), g
 
 The point starts at the middle of the coupler. Drag it to move it along the coupler, anywhere between the two joints; the curve is redrawn as the point slides, as the path that point takes over the crank positions already visited. Dragged to within 10 px of either joint, the point snaps onto it, and is then exactly at the joint. When the point sits on the crank end, press its dot to move the point and just outside it to turn the crank.
 
-Press the coupler itself, on a stretch clear of the dot, and the point comes to that spot. It stays held until the button is let go, so it can be dragged on along the coupler from there, and it snaps onto a joint in the same way. The press may be up to 10 px to either side of the coupler. Within 16 px of the crank end it turns the crank instead, and where the crank and the coupler are both in reach, as when one is folded over the other, the press takes the one whose line is nearer.
+Click the coupler itself, on a stretch clear of the dot, and a curve lands at that spot while the point stays where it is. The curve is the path that spot of the coupler takes over the crank positions already visited, drawn thinner than the point's curve and in the same colour, and it grows with the point's curve as the crank turns. Each click drops another, and a second click on the same spot adds nothing. A dropped curve has no dot and cannot be moved. A click within 10 px of a joint drops the curve on the joint. The click may be up to 10 px to either side of the coupler. Within 16 px of the crank end it takes the crank instead, and where the crank and the coupler are both in reach, as when one is folded over the other, it goes to the one whose line is nearer.
 
-Beside the "Clear path" button, a button shows the point's colour as a dot and opens a menu of six colours: green, purple, red, pink, teal and brown. Picking one recolours the point and its curve at once.
+Beside the "Clear paths" button, a button shows the point's colour as a dot and opens a menu of six colours: green, purple, red, pink, teal and brown. Picking one recolours the point, its curve and the dropped curves at once.
 
-The "Clear path" button beside the "Run crank" toggle wipes the curve and forgets the crank positions visited, so moving the point afterwards, or a new length, brings none of the old curve back. The curve starts again from where the crank is, and a run in progress carries on drawing it.
+The "Clear paths" button beside the "Run crank" toggle wipes the point's curve, removes the dropped curves and forgets the crank positions visited, so moving the point afterwards, or a new length, brings none of the old curves back. The point's curve starts again from where the crank is, and a run in progress carries on drawing it.
 
 After the colour button there is a field for the length of each link, named by the joints it joins. Type a length and the drawing follows at every keystroke, with no Enter needed:
 
 - The crank keeps its angle and the other joints move to where the new lengths put them. If the links cannot be joined at that angle, the crank goes to the nearest angle where they can, and comes back when a later length allows it.
-- The curve is redrawn as the new linkage's path over the crank positions already visited, as far as the crank can still reach them, and the view is sized again for the new linkage's reach.
+- Each curve is redrawn as the new linkage's path over the crank positions already visited, as far as the crank can still reach them, and the view is sized again for the new linkage's reach.
 - A length that will not do (not a number above zero, or one the links cannot be joined with at any crank angle) turns its field red, a line under the caption says what is wrong, and the drawing keeps the last lengths that worked. The other fields go on working meanwhile. A field with nothing in it yet is just waiting.
 - Escape puts a field back to the length drawn, and so does leaving it empty.
 - The link between two fixed joints is changed by moving one of them along it, the crank's own pivot only if the other cannot move. Where fixed joints brace each other, so that neither end is free to move, the field is greyed out.
@@ -35,7 +35,7 @@ The "Run crank" toggle turns the crank by itself at 45° a second. It switches i
 
 The File menu has Open (Ctrl+O), Save (Ctrl+S), Save As (Shift+Ctrl+S) and Quit (Ctrl+Q).
 
-Save writes the linkage as it is drawn: the joints where they are now, so the lengths typed and the crank's angle go with them, and the traced point with where it sits on the coupler, its colour and its curve. Open shows a file in place of the linkage on show, and one that was saved comes back as it was, curve included. A file with no traced point in it, such as the fixture, opens with the point at its starting place.
+Save writes the linkage as it is drawn: the joints where they are now, so the lengths typed and the crank's angle go with them, and the traced point with where it sits on the coupler, its colour and its curve, and the dropped curves. Open shows a file in place of the linkage on show, and one that was saved comes back as it was, curves included. A file with no traced point in it, such as the fixture, opens with the point at its starting place.
 
 - Save writes to the file that was opened or last saved to. The fixture that `make run` shows when no file is given is not written over: the first Save asks for a name, as Save As does.
 - Nothing asks before a linkage that has not been saved is replaced by Open, or before Quit.
@@ -52,14 +52,18 @@ A saved file is a linkage file like the fixture, with two members more:
   "visited": [25.0, 70.2],
   "points": [
     {"along": 0.5, "color": "green", "path": [[40, 25], [39.9, 25.1]]}
+  ],
+  "curves": [
+    {"along": 0.8, "path": [[55, 28], [54.9, 28.1]]}
   ]
 }
 ```
 
 - `counterclockwise` says which way the linkage is put together: going from B to D and on to C turns counter-clockwise. It is only looked at when the pose has C on the line from B to D, as it is with the crank against a limit, where the coordinates cannot say.
-- `crank` is the crank's angle in degrees, `drawn` the crank angles the curve covers and `visited` the ones the crank has been turned to, which is more than `drawn` only after a change of lengths has put some of them out of reach.
+- `crank` is the crank's angle in degrees, `drawn` the crank angles the curves cover and `visited` the ones the crank has been turned to, which is more than `drawn` only after a change of lengths has put some of them out of reach.
 - `along` is how far along the coupler the point sits, from 0 at the crank end to 1.
-- `path` is the curve, in the file's coordinates, for other programs to draw. The viewer does not read it: it draws the curve again by turning the linkage through the `drawn` angles, so editing `path` by hand changes nothing.
+- `curves` lists the dropped curves, each with how far `along` the coupler its spot is. A file with none dropped leaves it out.
+- `path` is the curve, in the file's coordinates, for other programs to draw. The viewer does not read it: it draws the curves again by turning the linkage through the `drawn` angles, so editing `path` by hand changes nothing.
 
 `make test` runs the kinematics, link length, trace, file and motor tests.
 
