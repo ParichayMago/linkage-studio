@@ -4,6 +4,7 @@
 
 #include "document.h"
 #include "kinematics.h"
+#include "length_text.h"
 #include "linkage.h"
 #include "motor.h"
 #include "trace.h"
@@ -1044,55 +1045,6 @@ static char *link_name(const App *app, guint index)
     return g_strdup_printf("%s–%s", joint_at(app, link->a)->name, joint_at(app, link->b)->name);
 }
 
-/* A length as a field first shows it: to two decimal places, or to three
-   figures when it is below 1, without zeros on the end. */
-static char *format_length(double length)
-{
-    int decimals = 2;
-    if (length > 0 && length < 1)
-        decimals = MIN(2 + (int)ceil(-log10(length)), 12);
-    char *text = g_strdup_printf("%.*f", decimals, length);
-    size_t end = strlen(text);
-    while (end > 1 && text[end - 1] == '0')
-        end--;
-    if (end > 1 && !g_ascii_isdigit(text[end - 1]))
-        end--; /* the decimal point, with nothing left after it */
-    text[end] = 0;
-    return text;
-}
-
-static gboolean is_blank(const char *text)
-{
-    while (g_ascii_isspace(*text))
-        text++;
-    return !*text;
-}
-
-/* Whether a field's text is not a length yet but may be the start of one:
-   nothing, or a number so far without a digit above zero, like "0.". */
-static gboolean is_unfinished(const char *text)
-{
-    gboolean point = FALSE;
-    while (g_ascii_isspace(*text))
-        text++;
-    if (*text == '+')
-        text++;
-    for (; *text == '0' || ((*text == '.' || *text == ',') && !point); text++)
-        point = point || *text != '0';
-    return is_blank(text);
-}
-
-/* Reads a length: a number above zero and nothing else. */
-static gboolean parse_length(const char *text, double *length)
-{
-    char *end;
-    double value = g_strtod(text, &end);
-    if (end == text || !is_blank(end) || !isfinite(value) || value <= 0)
-        return FALSE;
-    *length = value;
-    return TRUE;
-}
-
 /* A length as it was typed, to go in a sentence: without the spaces around
    it, or a decimal point that has nothing after it yet, which would read as
    a full stop. */
@@ -1126,15 +1078,15 @@ static void show_problems(App *app)
         const char *text = gtk_entry_get_text(GTK_ENTRY(field->entry));
         GtkStyleContext *style = gtk_widget_get_style_context(field->entry);
         double length, has = kinematics_length(app->kinematics, field->link);
-        gboolean read = parse_length(text, &length);
+        gboolean read = length_parse(text, &length);
 
-        if (!field->typed || is_unfinished(text) || (read && length == has)) {
+        if (!field->typed || length_is_unfinished(text) || (read && length == has)) {
             gtk_style_context_remove_class(style, GTK_STYLE_CLASS_ERROR);
             continue;
         }
         gtk_style_context_add_class(style, GTK_STYLE_CLASS_ERROR);
 
-        char *name = link_name(app, field->link), *shown = format_length(has);
+        char *name = link_name(app, field->link), *shown = length_format(has);
         if (read) {
             char *asked = typed_length(text);
             g_ptr_array_add(unjoined, g_strdup_printf("%s at %s", name, asked));
@@ -1213,7 +1165,7 @@ static void on_length_changed(GtkEditable *editable, gpointer user_data)
         double length;
         if (this_one)
             field->typed = TRUE;
-        if (field->typed && parse_length(gtk_entry_get_text(GTK_ENTRY(field->entry)), &length)) {
+        if (field->typed && length_parse(gtk_entry_get_text(GTK_ENTRY(field->entry)), &length)) {
             all[field->link] = length;
             if (this_one)
                 one[field->link] = length;
@@ -1232,7 +1184,7 @@ static void on_length_changed(GtkEditable *editable, gpointer user_data)
 /* Shows a field's link at the length it has. */
 static void show_length(App *app, LengthField *field)
 {
-    char *text = format_length(kinematics_length(app->kinematics, field->link));
+    char *text = length_format(kinematics_length(app->kinematics, field->link));
     g_signal_handlers_block_by_func(field->entry, on_length_changed, app);
     gtk_entry_set_text(GTK_ENTRY(field->entry), text);
     g_signal_handlers_unblock_by_func(field->entry, on_length_changed, app);
@@ -1251,7 +1203,7 @@ static gboolean on_length_focus_out(GtkWidget *entry, GdkEventFocus *event, gpoi
         return FALSE;
     for (guint i = 0; i < app->fields->len; i++) {
         LengthField *field = &g_array_index(app->fields, LengthField, i);
-        if (field->entry == entry && is_unfinished(gtk_entry_get_text(GTK_ENTRY(entry)))) {
+        if (field->entry == entry && length_is_unfinished(gtk_entry_get_text(GTK_ENTRY(entry)))) {
             show_length(app, field);
             show_problems(app);
         }
@@ -1291,16 +1243,48 @@ static void on_fields_allocated(GtkWidget *scroller, GdkRectangle *allocation, g
         app->scrollbar_idle = g_idle_add(update_fields_scrollbar, app);
 }
 
-/* Escape takes a field back to its link's length as drawn. */
+/* Puts a field's length up or down by `step`, as if the new one had been
+   typed: the drawing follows. */
+static void step_length(App *app, LengthField *field, double step)
+{
+    char *text = length_step(gtk_entry_get_text(GTK_ENTRY(field->entry)),
+                             kinematics_length(app->kinematics, field->link), step);
+    if (text) {
+        gtk_entry_set_text(GTK_ENTRY(field->entry), text);
+        gtk_editable_set_position(GTK_EDITABLE(field->entry), -1);
+    }
+    g_free(text);
+}
+
+/* Escape takes a field back to its link's length as drawn. Up and Down step
+   the length, and by more with Shift. */
 static gboolean on_length_key(GtkWidget *entry, GdkEventKey *event, gpointer user_data)
 {
     App *app = user_data;
+    double size = event->state & GDK_SHIFT_MASK ? LENGTH_BIG_STEP : LENGTH_STEP, step = 0;
 
-    if (event->keyval != GDK_KEY_Escape)
+    switch (event->keyval) {
+    case GDK_KEY_Escape:
+        break;
+    case GDK_KEY_Up:
+    case GDK_KEY_KP_Up:
+        step = size;
+        break;
+    case GDK_KEY_Down:
+    case GDK_KEY_KP_Down:
+        step = -size;
+        break;
+    default:
         return FALSE;
+    }
+
     for (guint i = 0; i < app->fields->len; i++) {
         LengthField *field = &g_array_index(app->fields, LengthField, i);
-        if (field->entry == entry) {
+        if (field->entry != entry)
+            continue;
+        if (step != 0) {
+            step_length(app, field, step);
+        } else {
             show_length(app, field);
             gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
             show_problems(app);
@@ -1337,10 +1321,12 @@ static GtkWidget *make_length_fields(App *app)
                                   name);
         } else if (app->linkage->units) {
             tip = g_strdup_printf("Length of link %s, in %s. The drawing follows as you type; "
+                                  "Up and Down step the length, and "
                                   "Escape puts back the length drawn.",
                                   name, app->linkage->units);
         } else {
             tip = g_strdup_printf("Length of link %s. The drawing follows as you type; "
+                                  "Up and Down step the length, and "
                                   "Escape puts back the length drawn.",
                                   name);
         }

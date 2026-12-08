@@ -26,6 +26,7 @@ After the colour button there is a field for the length of each link, named by t
 - A length the links can only just be joined with is drawn too, at the one crank angle that allows it, with the links stretched out in line: the crank-rocker with C–D at 2 lies flat along its frame. The crank cannot be turned from there until a length gives it room, so 2.5 typed in that field is drawn at 2 on the way, and at 2.5 with the crank still along the frame.
 - Each curve is redrawn as the new linkage's path over the crank positions already visited, as far as the crank can still reach them, and the view is sized again for the new linkage's reach.
 - A length that will not do (not a number above zero, or one the links cannot be joined with at any crank angle) turns its field red, a line under the caption says what is wrong, and the drawing keeps the last lengths that worked. The other fields go on working meanwhile. A field with nothing in it yet is just waiting.
+- The Up and Down keys step the length in the field by 0.1, and by 1 with Shift held, and the drawing follows as it does for a length typed. The step is taken from the number in the field, or from the length drawn when the field holds none, and keeps its decimal places: Up on 50.99 gives 51.09. A step that would leave nothing above zero is not taken.
 - Escape puts a field back to the length drawn, and so does leaving it empty.
 - The link between two fixed joints is changed by moving one of them along it, the crank's own pivot only if the other cannot move. Where fixed joints brace each other, so that neither end is free to move, the field is greyed out.
 - The fields sit beside the buttons while the window is wide enough for all of them. In a narrower window, such as the one the viewer opens with, they drop to a row of their own under the buttons, and go back up when the window is widened. When there are more fields than fit across the window even so, that row scrolls sideways. A field keeps the focus and what was typed in it as it moves.
@@ -79,6 +80,6 @@ A saved file is a linkage file like the fixture, with two members more:
 - `curves` lists the dropped curves, each with how far `along` the coupler its spot is. A file with none dropped leaves it out.
 - `path` is the curve, in the file's coordinates, for other programs to draw. The viewer does not read it: it draws the curves again by turning the linkage through the `drawn` angles, so editing `path` by hand changes nothing.
 
-`make test` runs the kinematics, link length, trace, file and motor tests.
+`make test` runs the kinematics, link length, length field text, trace, file and motor tests.
 
 The Linux desktop environment has GTK 3, Cairo and SDL2 development files. Xvfb and xdotool are installed for headless interaction tests.

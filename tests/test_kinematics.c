@@ -4,6 +4,7 @@
 
 #include "document.h"
 #include "kinematics.h"
+#include "length_text.h"
 #include "motor.h"
 #include "trace.h"
 
@@ -660,6 +661,74 @@ static void test_lengths_find_where_the_links_only_just_join(void)
     g_assert_cmpfloat(side(linkage, B, D, C), >, 0);
     kinematics_free(kinematics);
     linkage_free(linkage);
+}
+
+static void assert_step(const char *text, double drawn, double step, const char *expected)
+{
+    char *stepped = length_step(text, drawn, step);
+    g_assert_cmpstr(stepped, ==, expected);
+    g_free(stepped);
+}
+
+static void test_lengths_step_the_text_of_a_field(void)
+{
+    const double drawn = sqrt(2600); /* the four-bar's coupler, shown as 50.99 */
+
+    /* A tenth at a time, and one at a time: the decimal places typed stay,
+       and a whole number gets the one a tenth needs. */
+    assert_step("50.99", drawn, LENGTH_STEP, "51.09");
+    assert_step("50.99", drawn, -LENGTH_STEP, "50.89");
+    assert_step("50.99", drawn, LENGTH_BIG_STEP, "51.99");
+    assert_step("50.99", drawn, -LENGTH_BIG_STEP, "49.99");
+    assert_step("25", drawn, LENGTH_STEP, "25.1");
+    assert_step("25", drawn, -LENGTH_STEP, "24.9");
+    assert_step("25", drawn, LENGTH_BIG_STEP, "26");
+    assert_step("1.005", drawn, LENGTH_STEP, "1.105");
+    assert_step(" 7 ", drawn, LENGTH_BIG_STEP, "8");
+    assert_step("1.", drawn, LENGTH_STEP, "1.1");
+
+    /* No zeros are left on the end, and tenths add up without drifting. */
+    assert_step("24.9", drawn, LENGTH_STEP, "25");
+    assert_step("9.95", drawn, LENGTH_STEP, "10.05");
+    char *text = g_strdup("0.1");
+    for (int i = 0; i < 1000; i++) {
+        char *next = length_step(text, drawn, LENGTH_STEP);
+        g_free(text);
+        text = next;
+    }
+    g_assert_cmpstr(text, ==, "100.1");
+    for (int i = 0; i < 1000; i++) {
+        char *next = length_step(text, drawn, -LENGTH_STEP);
+        g_free(text);
+        text = next;
+    }
+    g_assert_cmpstr(text, ==, "0.1");
+    g_free(text);
+
+    /* A field that holds no length steps from the one drawn, as it is
+       shown. */
+    assert_step("", drawn, LENGTH_STEP, "51.09");
+    assert_step("abc", drawn, -LENGTH_BIG_STEP, "49.99");
+    assert_step("0.", drawn, LENGTH_STEP, "51.09");
+    assert_step("-3", 80, LENGTH_BIG_STEP, "81");
+
+    /* A step that would leave nothing above zero is not taken. */
+    assert_step("0.1", drawn, -LENGTH_STEP, NULL);
+    assert_step("1", drawn, -LENGTH_BIG_STEP, NULL);
+    assert_step("0.5", drawn, -LENGTH_BIG_STEP, NULL);
+    assert_step("0.05", drawn, -LENGTH_STEP, NULL);
+    assert_step("0.2", drawn, -LENGTH_STEP, "0.1");
+    assert_step("1.1", drawn, -LENGTH_BIG_STEP, "0.1");
+    assert_step("", 0.1, -LENGTH_STEP, NULL);
+    /* Up from a length too short to show as anything but 0. */
+    assert_step("", 1e-14, LENGTH_STEP, "0.1");
+
+    /* What a step gives reads back as the length it shows. */
+    double length;
+    char *stepped = length_step("50.99", drawn, LENGTH_STEP);
+    g_assert_true(length_parse(stepped, &length));
+    g_assert_cmpfloat(length, ==, 51.09);
+    g_free(stepped);
 }
 
 static void test_lengths_move_fixed_joints(void)
@@ -2085,6 +2154,7 @@ int main(int argc, char **argv)
                     test_lengths_are_solved_from_where_the_crank_is);
     g_test_add_func("/lengths/find-where-the-links-only-just-join",
                     test_lengths_find_where_the_links_only_just_join);
+    g_test_add_func("/lengths/step-the-text-of-a-field", test_lengths_step_the_text_of_a_field);
     g_test_add_func("/lengths/move-fixed-joints", test_lengths_move_fixed_joints);
     g_test_add_func("/trace/grows-with-new-ground-only", test_trace_grows_with_new_ground_only);
     g_test_add_func("/trace/follows-moved-point", test_trace_follows_moved_point);
