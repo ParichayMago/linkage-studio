@@ -1,0 +1,33 @@
+#pragma once
+
+#include "linkage.h"
+
+/*
+ * The path drawn by a point fixed to one link as the crank turns. The path
+ * covers the crank angles visited so far and is kept in crank-angle order, so
+ * going back over old ground adds nothing to it. The point can be moved along
+ * its link; the path is then that of the new point over the same crank angles.
+ */
+typedef struct Trace Trace;
+
+/* Follows the point `along` of the way from joint `a` to joint `b` (0.5 is
+   the middle of the link), starting from the current pose. `linkage` must
+   outlive the result. */
+Trace *trace_new(const Linkage *linkage, guint a, guint b, double along, double crank_angle);
+void trace_free(Trace *trace);
+
+/* How far along its link the traced point sits, as given to trace_new. */
+double trace_along(const Trace *trace);
+
+/* Puts the traced point elsewhere along its link and redraws the path as
+   the one that point takes over the crank angles visited so far. */
+void trace_move(Trace *trace, double along);
+
+/* Call after each move of the linkage, with the crank angle it is now at. */
+void trace_record(Trace *trace, double crank_angle);
+
+/* Where the traced point is now. */
+Point trace_point(const Trace *trace);
+
+/* The path so far; valid until the next trace_record or trace_move. */
+const Point *trace_path(const Trace *trace, guint *count);
