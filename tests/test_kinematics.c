@@ -1003,8 +1003,8 @@ static void test_trace_snaps_to_ends(void)
     linkage_free(linkage);
 }
 
-/* Two points of one coupler, as the viewer traces them: one going over of
-   the crank angles visited redraws both paths. */
+/* Two points of one coupler: one going over of the crank angles visited
+   redraws both paths. */
 static void test_trace_pair_is_redrawn_together(void)
 {
     Linkage *linkage = load(FOUR_BAR);
@@ -1183,7 +1183,7 @@ static void assert_same_angles(const Trace *trace, double crank, const Trace *ot
                                    1e-9);
 }
 
-/* A linkage with two traces on its coupler B-C, as the viewer has them. */
+/* A linkage with two traces on its coupler B-C, as a file may hold them. */
 typedef struct {
     Linkage *linkage;
     Kinematics *kinematics;

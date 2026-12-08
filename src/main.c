@@ -24,7 +24,8 @@
 #define JOINT_RADIUS 6.0
 #define HANDLE_RADIUS 8.0
 #define GRAB_RADIUS 16.0 /* px around the crank end that start a drag */
-#define CRANK_GRAB_RADIUS 10.0 /* px either side of the crank's line that start a drag */
+/* px either side of the crank's line, or of the coupler's, that start a drag */
+#define LINK_GRAB_RADIUS 10.0
 /* px around the crank pivot where the pointer is too close to take hold by:
    a pixel of travel there is a large swing about the pivot. */
 #define PIVOT_CLEARANCE 8.0
@@ -32,13 +33,10 @@
 #define GROUND_HALF_WIDTH 18.0 /* px a ground symbol reaches to each side of its joint */
 #define GROUND_DEPTH 24.0      /* px a ground symbol reaches below its joint */
 #define GROUND_LABEL_GAP 4.0   /* px kept free between a ground symbol and a label */
-/* Where each point traced on the coupler starts, as a fraction of the way
-   along it from the crank end: at the middle and a third of the way. */
-static const double TRACE_STARTS[] = {0.5, 1.0 / 3};
-#define TRACE_COUNT G_N_ELEMENTS(TRACE_STARTS)
-/* The colours a traced point's dot and path can be given, as its menu lists
-   them. Point n starts with the nth. None is close to the orange of the
-   crank or the blue of the other links. */
+#define TRACE_START 0.5 /* where the traced point starts: halfway along the coupler */
+/* The colours the traced point's dot and path can be given, as the menu
+   lists them. The point starts with the first. None is close to the orange
+   of the crank or the blue of the other links. */
 static const struct {
     const char *name;
     double red, green, blue;
@@ -47,7 +45,6 @@ static const struct {
     {"Pink", 0.93, 0.33, 0.64},   {"Teal", 0.00, 0.56, 0.62},   {"Brown", 0.50, 0.31, 0.12},
 };
 #define PALETTE_COUNT G_N_ELEMENTS(PALETTE)
-G_STATIC_ASSERT(TRACE_COUNT <= PALETTE_COUNT);
 #define SWATCH_SIZE 14.0 /* px across the dot that shows a colour in a menu */
 /* Key of the palette index a swatch widget shows, kept on the widget. */
 #define SWATCH_COLOR "linkage-swatch-color"
@@ -71,6 +68,14 @@ typedef enum {
     DRAG_CRANK,
     DRAG_TRACE_POINT,
 } Drag;
+
+/* What a press can land on. */
+typedef enum {
+    TARGET_NONE,
+    TARGET_TRACE_POINT,
+    TARGET_CRANK,
+    TARGET_COUPLER, /* clear of the traced point on it */
+} Target;
 
 /* Layout of the panel that gives the crank angle and, in a row above it that
    shows only while a traced point is dragged, that point's coordinates. It
@@ -103,11 +108,11 @@ typedef struct {
 
     Linkage *linkage;
     Kinematics *kinematics; /* NULL when the linkage cannot be driven */
-    Trace *traces[TRACE_COUNT]; /* all NULL when there is no coupler to trace */
-    guint colors[TRACE_COUNT];  /* each one's colour, as an index into PALETTE */
-    GtkWidget *color_swatches[TRACE_COUNT]; /* the dot on each one's colour menu button */
-    GtkWidget *color_items[TRACE_COUNT][PALETTE_COUNT]; /* the items of each one's menu */
-    Link coupler;           /* the link the traced points ride on; valid with traces */
+    Trace *trace;           /* NULL when there is no coupler to trace */
+    guint color;            /* the traced point's colour, as an index into PALETTE */
+    GtkWidget *color_swatch; /* the dot on the colour menu button */
+    GtkWidget *color_items[PALETTE_COUNT]; /* the items of the colour menu */
+    Link coupler;           /* the link the traced point rides on; valid with trace */
     char *caption;
     GArray *fields; /* LengthField: one for each link that has two ends */
     GtkWidget *fields_row;      /* the box the fields are in */
@@ -117,7 +122,6 @@ typedef struct {
     Bounds bounds;  /* what the view keeps in sight */
     Panel panel; /* valid when the linkage can be driven; there is none otherwise */
     Drag drag;
-    guint held; /* which of the traced points a DRAG_TRACE_POINT has hold of */
     /* What is dragged minus where the pointer asked it to be when the drag
        began: an angle for the crank, a fraction of the coupler for the point. */
     double grab_offset;
@@ -224,59 +228,49 @@ static void draw_links(cairo_t *cr, const App *app, const View *view)
     cairo_set_dash(cr, NULL, 0, 0);
 }
 
-static gboolean has_traces(const App *app)
+static void set_palette_color(cairo_t *cr, guint color)
 {
-    return app->traces[0] != NULL;
+    cairo_set_source_rgb(cr, PALETTE[color].red, PALETTE[color].green, PALETTE[color].blue);
 }
 
-static void set_palette_color(cairo_t *cr, guint color, double alpha)
+static void set_trace_color(cairo_t *cr, const App *app)
 {
-    cairo_set_source_rgba(cr, PALETTE[color].red, PALETTE[color].green, PALETTE[color].blue,
-                          alpha);
+    set_palette_color(cr, app->color);
 }
 
-static void set_trace_color(cairo_t *cr, const App *app, guint index)
+/* The path the traced point has covered so far. */
+static void draw_trace_path(cairo_t *cr, const App *app, const View *view)
 {
-    set_palette_color(cr, app->colors[index], 1);
-}
-
-/* The paths the traced points have covered so far. */
-static void draw_trace_paths(cairo_t *cr, const App *app, const View *view)
-{
-    if (!has_traces(app))
+    if (!app->trace)
         return;
+
+    guint count;
+    const Point *path = trace_path(app->trace, &count);
 
     cairo_set_line_width(cr, 2.5);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    for (guint t = 0; t < TRACE_COUNT; t++) {
-        guint count;
-        const Point *path = trace_path(app->traces[t], &count);
-
-        set_trace_color(cr, app, t);
-        for (guint i = 0; i < count; i++) {
-            double x, y;
-            point_to_screen(view, path[i], &x, &y);
-            cairo_line_to(cr, x, y);
-        }
-        cairo_stroke(cr);
+    set_trace_color(cr, app);
+    for (guint i = 0; i < count; i++) {
+        double x, y;
+        point_to_screen(view, path[i], &x, &y);
+        cairo_line_to(cr, x, y);
     }
+    cairo_stroke(cr);
 }
 
-static void draw_trace_points(cairo_t *cr, const App *app, const View *view)
+static void draw_trace_point(cairo_t *cr, const App *app, const View *view)
 {
-    if (!has_traces(app))
+    if (!app->trace)
         return;
 
-    for (guint t = 0; t < TRACE_COUNT; t++) {
-        double x, y;
-        point_to_screen(view, trace_point(app->traces[t]), &x, &y);
-        cairo_arc(cr, x, y, TRACE_DOT_RADIUS, 0, 2 * G_PI);
-        set_trace_color(cr, app, t);
-        cairo_fill_preserve(cr);
-        cairo_set_source_rgb(cr, 1, 1, 1);
-        cairo_set_line_width(cr, 1.5);
-        cairo_stroke(cr);
-    }
+    double x, y;
+    point_to_screen(view, trace_point(app->trace), &x, &y);
+    cairo_arc(cr, x, y, TRACE_DOT_RADIUS, 0, 2 * G_PI);
+    set_trace_color(cr, app);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_set_line_width(cr, 1.5);
+    cairo_stroke(cr);
 }
 
 static void draw_ground_symbol(cairo_t *cr, double x, double y)
@@ -504,7 +498,7 @@ static void measure_panel(App *app)
 
     format_angle(longest, sizeof longest, -179.9 * G_PI / 180);
     double row_width = text_width(cr, CRANK_HEADING) + PANEL_COLUMN_GAP + number_width(cr, longest);
-    if (has_traces(app)) {
+    if (app->trace) {
         panel->number_width =
             ceil(fmax(widest_coordinate(cr, app->bounds.min_x, app->bounds.max_x),
                       widest_coordinate(cr, app->bounds.min_y, app->bounds.max_y)));
@@ -558,12 +552,12 @@ static void draw_panel(cairo_t *cr, const App *app, double width, double height)
 
     if (point_row) {
         /* Named by a dot like the one being dragged. */
-        Point point = trace_point(app->traces[app->held]);
+        Point point = trace_point(app->trace);
         baseline -= PANEL_ROW;
 
         cairo_arc(cr, left + PANEL_PADDING + PANEL_DOT_RADIUS, baseline - PANEL_DOT_RADIUS,
                   PANEL_DOT_RADIUS, 0, 2 * G_PI);
-        set_trace_color(cr, app, app->held);
+        set_trace_color(cr, app);
         cairo_fill(cr);
         cairo_set_source_rgb(cr, 0.1, 0.1, 0.1);
         format_coordinate(text, sizeof text, point.x);
@@ -582,9 +576,9 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
     cairo_paint(cr);
 
     draw_links(cr, app, &view);
-    draw_trace_paths(cr, app, &view);
+    draw_trace_path(cr, app, &view);
     draw_joints(cr, app, &view);
-    draw_trace_points(cr, app, &view);
+    draw_trace_point(cr, app, &view);
     draw_labels(cr, app, &view);
     draw_caption(cr, app, gtk_widget_get_allocated_width(widget));
     draw_panel(cr, app, gtk_widget_get_allocated_width(widget),
@@ -592,27 +586,21 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
     return TRUE;
 }
 
-/* Whether a widget position is on the crank: near its line anywhere from the
-   pivot to the end, or in the wider circle around the end. */
-static gboolean over_crank(const App *app, GtkWidget *widget, double x, double y)
+/* How far a widget position is, in px, from the line between two joints as
+   it is drawn, anywhere from one joint to the other. */
+static double distance_to_line(const View *view, const Joint *a, const Joint *b, double x,
+                               double y)
 {
-    const Joint *end = crank_end(app);
-    if (!end)
-        return FALSE;
-    View view = widget_view(app, widget);
-    double pivot_x, pivot_y, end_x, end_y;
-    to_screen(&view, crank_pivot(app), &pivot_x, &pivot_y);
-    to_screen(&view, end, &end_x, &end_y);
-    if (hypot(x - end_x, y - end_y) <= GRAB_RADIUS)
-        return TRUE;
+    double ax, ay, bx, by;
+    to_screen(view, a, &ax, &ay);
+    to_screen(view, b, &bx, &by);
 
-    double span_x = end_x - pivot_x, span_y = end_y - pivot_y;
+    double span_x = bx - ax, span_y = by - ay;
     double length_squared = span_x * span_x + span_y * span_y;
     double along = 0;
     if (length_squared > 0)
-        along = CLAMP(((x - pivot_x) * span_x + (y - pivot_y) * span_y) / length_squared, 0, 1);
-    return hypot(x - (pivot_x + along * span_x), y - (pivot_y + along * span_y)) <=
-           CRANK_GRAB_RADIUS;
+        along = CLAMP(((x - ax) * span_x + (y - ay) * span_y) / length_squared, 0, 1);
+    return hypot(x - (ax + along * span_x), y - (ay + along * span_y));
 }
 
 /* Direction from the crank pivot to a widget position, as a crank angle.
@@ -641,24 +629,15 @@ static void take_crank_hold(App *app, GtkWidget *widget, double x, double y)
         app->grab_offset = kinematics_crank_angle(app->kinematics) - asked;
 }
 
-/* Whether a widget position is on a traced point, and on which if `index`
-   is given. Where the points overlap it is the one drawn on top. */
-static gboolean over_trace_point(const App *app, GtkWidget *widget, double x, double y,
-                                 guint *index)
+/* Whether a widget position is on the traced point. */
+static gboolean over_trace_point(const App *app, GtkWidget *widget, double x, double y)
 {
-    if (!has_traces(app))
+    if (!app->trace)
         return FALSE;
     View view = widget_view(app, widget);
-    for (guint t = TRACE_COUNT; t-- > 0;) {
-        double point_x, point_y;
-        point_to_screen(&view, trace_point(app->traces[t]), &point_x, &point_y);
-        if (hypot(x - point_x, y - point_y) <= TRACE_GRAB_RADIUS) {
-            if (index)
-                *index = t;
-            return TRUE;
-        }
-    }
-    return FALSE;
+    double point_x, point_y;
+    point_to_screen(&view, trace_point(app->trace), &point_x, &point_y);
+    return hypot(x - point_x, y - point_y) <= TRACE_GRAB_RADIUS;
 }
 
 /* The spot on the coupler's line nearest a widget position, as a fraction of
@@ -681,13 +660,57 @@ static gboolean pointer_along(const App *app, GtkWidget *widget, double x, doubl
     return TRUE;
 }
 
+/* What a press at a widget position takes hold of. The traced point is
+   drawn on top, so it comes first, and then the circle around the crank
+   end. Where the crank and the coupler are both in reach, as they are
+   beside the joint they share, it is the one whose line is nearer. */
+static Target target_at(const App *app, GtkWidget *widget, double x, double y)
+{
+    if (!app->kinematics)
+        return TARGET_NONE;
+
+    /* The point can only be put somewhere along a coupler that has some
+       length on screen. */
+    double along;
+    gboolean slides = app->trace && pointer_along(app, widget, x, y, &along, NULL);
+    if (slides && over_trace_point(app, widget, x, y))
+        return TARGET_TRACE_POINT;
+
+    View view = widget_view(app, widget);
+    const Joint *pivot = crank_pivot(app), *end = crank_end(app);
+    double end_x, end_y;
+    to_screen(&view, end, &end_x, &end_y);
+    if (hypot(x - end_x, y - end_y) <= GRAB_RADIUS)
+        return TARGET_CRANK;
+
+    double crank = distance_to_line(&view, pivot, end, x, y);
+    if (slides) {
+        double coupler = distance_to_line(&view, joint_at(app, app->coupler.a),
+                                          joint_at(app, app->coupler.b), x, y);
+        if (coupler <= LINK_GRAB_RADIUS && coupler < crank)
+            return TARGET_COUPLER;
+    }
+    return crank <= LINK_GRAB_RADIUS ? TARGET_CRANK : TARGET_NONE;
+}
+
 static void update_cursor(const App *app, GtkWidget *widget, double x, double y)
 {
     const char *name = NULL;
-    if (app->drag != DRAG_NONE)
+    if (app->drag != DRAG_NONE) {
         name = "grabbing";
-    else if (over_trace_point(app, widget, x, y, NULL) || over_crank(app, widget, x, y))
-        name = "grab";
+    } else {
+        switch (target_at(app, widget, x, y)) {
+        case TARGET_TRACE_POINT:
+        case TARGET_CRANK:
+            name = "grab";
+            break;
+        case TARGET_COUPLER:
+            name = "pointer"; /* a press here brings the point over */
+            break;
+        case TARGET_NONE:
+            break;
+        }
+    }
     GdkCursor *cursor = name ? gdk_cursor_new_from_name(gtk_widget_get_display(widget), name) : NULL;
     gdk_window_set_cursor(gtk_widget_get_window(widget), cursor);
     g_clear_object(&cursor);
@@ -702,7 +725,7 @@ static void slide_trace_point(App *app, GtkWidget *widget)
     double asked, length;
     if (!pointer_along(app, widget, app->pointer_x, app->pointer_y, &asked, &length))
         return;
-    Trace *trace = app->traces[app->held];
+    Trace *trace = app->trace;
     double along = trace_snap_to_ends(CLAMP(asked + app->grab_offset, 0, 1),
                                       SNAP_DISTANCE / length);
     if (along != trace_along(trace)) {
@@ -714,7 +737,7 @@ static void slide_trace_point(App *app, GtkWidget *widget)
 static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpointer user_data)
 {
     App *app = user_data;
-    double asked;
+    double asked = 0;
 
     /* A press on the drawing is done with typing lengths. */
     gtk_widget_grab_focus(widget);
@@ -722,24 +745,30 @@ static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpoint
         app->drag != DRAG_NONE)
         return FALSE;
 
-    /* The traced points are drawn on top, so they get the press first. */
-    guint held;
-    if (over_trace_point(app, widget, event->x, event->y, &held) &&
-        pointer_along(app, widget, event->x, event->y, &asked, NULL)) {
-        app->drag = DRAG_TRACE_POINT;
-        app->held = held;
-        app->grab_offset = trace_along(app->traces[held]) - asked;
-        gtk_widget_queue_draw(widget); /* the panel shows the point while it is held */
-    } else if (over_crank(app, widget, event->x, event->y)) {
+    Target target = target_at(app, widget, event->x, event->y);
+    if (target == TARGET_NONE)
+        return FALSE;
+    app->pointer_x = event->x;
+    app->pointer_y = event->y;
+    if (target == TARGET_CRANK) {
         /* Taking hold of the crank takes it from the motor. */
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app->run_button), FALSE);
         app->drag = DRAG_CRANK;
         take_crank_hold(app, widget, event->x, event->y);
     } else {
-        return FALSE;
+        /* Works wherever target_at finds the traced point or the coupler. */
+        pointer_along(app, widget, event->x, event->y, &asked, NULL);
+        app->drag = DRAG_TRACE_POINT;
+        if (target == TARGET_TRACE_POINT) {
+            app->grab_offset = trace_along(app->trace) - asked;
+        } else {
+            /* The bare coupler: the point comes over to the press, and is
+               held there. */
+            app->grab_offset = 0;
+            slide_trace_point(app, widget);
+        }
+        gtk_widget_queue_draw(widget); /* the panel shows the point while it is held */
     }
-    app->pointer_x = event->x;
-    app->pointer_y = event->y;
     update_cursor(app, widget, event->x, event->y);
     return TRUE;
 }
@@ -821,18 +850,16 @@ static void on_run_toggled(GtkToggleButton *button, gpointer user_data)
     }
 }
 
-static void on_clear_paths(GtkButton *button, gpointer user_data)
+static void on_clear_path(GtkButton *button, gpointer user_data)
 {
     App *app = user_data;
     (void)button;
 
-    for (guint t = 0; t < TRACE_COUNT; t++)
-        trace_clear(app->traces[t], kinematics_crank_angle(app->kinematics));
+    trace_clear(app->trace, kinematics_crank_angle(app->kinematics));
     gtk_widget_queue_draw(app->area);
 }
 
-/* A dot in the palette colour kept on the widget, faint when that colour
-   cannot be picked. */
+/* A dot in the palette colour kept on the widget. */
 static gboolean on_swatch_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
 {
     guint color = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget), SWATCH_COLOR));
@@ -840,7 +867,7 @@ static gboolean on_swatch_draw(GtkWidget *widget, cairo_t *cr, gpointer user_dat
 
     cairo_arc(cr, gtk_widget_get_allocated_width(widget) / 2.0,
               gtk_widget_get_allocated_height(widget) / 2.0, SWATCH_SIZE / 2, 0, 2 * G_PI);
-    set_palette_color(cr, color, gtk_widget_is_sensitive(widget) ? 1 : 0.3);
+    set_palette_color(cr, color);
     cairo_fill(cr);
     return TRUE;
 }
@@ -861,79 +888,54 @@ static GtkWidget *make_swatch(guint color)
     return swatch;
 }
 
-/* Shows each point's colour on its menu button, and keeps a colour that one
-   point has from being picked for another, so that the paths can be told
-   apart. */
-static void update_color_menus(App *app)
-{
-    for (guint t = 0; t < TRACE_COUNT; t++) {
-        set_swatch_color(app->color_swatches[t], app->colors[t]);
-        for (guint c = 0; c < PALETTE_COUNT; c++) {
-            gboolean taken = FALSE;
-            for (guint other = 0; other < TRACE_COUNT; other++)
-                taken = taken || (other != t && app->colors[other] == c);
-            gtk_widget_set_sensitive(app->color_items[t][c], !taken);
-        }
-    }
-}
-
 static void on_color_picked(GtkCheckMenuItem *item, gpointer user_data)
 {
     App *app = user_data;
 
     if (!gtk_check_menu_item_get_active(item))
         return; /* the item of the colour given up */
-    for (guint t = 0; t < TRACE_COUNT; t++)
-        for (guint c = 0; c < PALETTE_COUNT; c++)
-            if (app->color_items[t][c] == GTK_WIDGET(item))
-                app->colors[t] = c;
-    update_color_menus(app);
+    for (guint c = 0; c < PALETTE_COUNT; c++)
+        if (app->color_items[c] == GTK_WIDGET(item))
+            app->color = c;
+    set_swatch_color(app->color_swatch, app->color);
     gtk_widget_queue_draw(app->area);
 }
 
-/* A button for each traced point that shows its colour and opens a menu of
-   the colours it can have. */
-static GtkWidget *make_color_menus(App *app)
+/* A button that shows the traced point's colour and opens a menu of the
+   colours it can have. */
+static GtkWidget *make_color_menu(App *app)
 {
-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-
-    for (guint t = 0; t < TRACE_COUNT; t++) {
-        GtkWidget *menu = gtk_menu_new();
-        GSList *group = NULL;
-        for (guint c = 0; c < PALETTE_COUNT; c++) {
-            GtkWidget *item = app->color_items[t][c] = gtk_radio_menu_item_new(group);
-            GtkWidget *label = gtk_label_new(PALETTE[c].name);
-            GtkWidget *content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-            group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(item));
-            gtk_box_pack_start(GTK_BOX(content), make_swatch(c), FALSE, FALSE, 0);
-            gtk_box_pack_start(GTK_BOX(content), label, FALSE, FALSE, 0);
-            gtk_container_add(GTK_CONTAINER(item), content);
-            gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item), c == app->colors[t]);
-            gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
-        }
-        /* Connected once the menu shows the point's colour, which is not a pick. */
-        for (guint c = 0; c < PALETTE_COUNT; c++)
-            g_signal_connect(app->color_items[t][c], "toggled", G_CALLBACK(on_color_picked), app);
-        gtk_widget_show_all(menu);
-
-        GtkWidget *button = gtk_menu_button_new();
-        GtkWidget *face = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-        app->color_swatches[t] = make_swatch(app->colors[t]);
-        gtk_box_pack_start(GTK_BOX(face), app->color_swatches[t], FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(face),
-                           gtk_image_new_from_icon_name("pan-down-symbolic", GTK_ICON_SIZE_BUTTON),
-                           FALSE, FALSE, 0);
-        gtk_container_add(GTK_CONTAINER(button), face);
-        gtk_menu_button_set_popup(GTK_MENU_BUTTON(button), menu);
-        gtk_widget_set_tooltip_text(button, "Pick another colour for the point and the path "
-                                            "drawn in this one");
-        char *name = g_strdup_printf("Colour of traced point %u", t + 1);
-        atk_object_set_name(gtk_widget_get_accessible(button), name);
-        g_free(name);
-        gtk_box_pack_start(GTK_BOX(row), button, FALSE, FALSE, 0);
+    GtkWidget *menu = gtk_menu_new();
+    GSList *group = NULL;
+    for (guint c = 0; c < PALETTE_COUNT; c++) {
+        GtkWidget *item = app->color_items[c] = gtk_radio_menu_item_new(group);
+        GtkWidget *label = gtk_label_new(PALETTE[c].name);
+        GtkWidget *content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(item));
+        gtk_box_pack_start(GTK_BOX(content), make_swatch(c), FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(content), label, FALSE, FALSE, 0);
+        gtk_container_add(GTK_CONTAINER(item), content);
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item), c == app->color);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
     }
-    update_color_menus(app);
-    return row;
+    /* Connected once the menu shows the point's colour, which is not a pick. */
+    for (guint c = 0; c < PALETTE_COUNT; c++)
+        g_signal_connect(app->color_items[c], "toggled", G_CALLBACK(on_color_picked), app);
+    gtk_widget_show_all(menu);
+
+    GtkWidget *button = gtk_menu_button_new();
+    GtkWidget *face = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    app->color_swatch = make_swatch(app->color);
+    gtk_box_pack_start(GTK_BOX(face), app->color_swatch, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(face),
+                       gtk_image_new_from_icon_name("pan-down-symbolic", GTK_ICON_SIZE_BUTTON),
+                       FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(button), face);
+    gtk_menu_button_set_popup(GTK_MENU_BUTTON(button), menu);
+    gtk_widget_set_tooltip_text(button, "Pick another colour for the point and the path "
+                                        "drawn in this one");
+    atk_object_set_name(gtk_widget_get_accessible(button), "Colour of the traced point");
+    return button;
 }
 
 /* A link's name: those of the joints it joins. */
@@ -1061,16 +1063,11 @@ static void linkage_resized(App *app)
 {
     app->bounds = kinematics_reach(app->kinematics);
     measure_panel(app);
-    if (has_traces(app)) {
-        /* The paths are the new linkage's, over the crank angles visited
-           before that it can still be turned to. Every trace has been
-           through the same angles, so they all ask for the same ones. */
+    if (app->trace) {
+        /* The path is the new linkage's, over the crank angles visited
+           before that it can still be turned to. */
         double low, high;
-        gboolean revisit = FALSE;
-        for (guint t = 0; t < TRACE_COUNT; t++)
-            revisit = trace_restart(app->traces[t], kinematics_crank_angle(app->kinematics),
-                                    &low, &high);
-        if (revisit)
+        if (trace_restart(app->trace, kinematics_crank_angle(app->kinematics), &low, &high))
             kinematics_revisit(app->kinematics, low, high);
     }
     gtk_widget_queue_draw(app->area);
@@ -1264,20 +1261,17 @@ static GtkWidget *make_length_fields(App *app)
 static void on_pose(double crank_angle, gpointer user_data)
 {
     App *app = user_data;
-    for (guint t = 0; t < TRACE_COUNT; t++)
-        trace_record(app->traces[t], crank_angle);
+    trace_record(app->trace, crank_angle);
 }
 
-/* Starts tracing the points of the coupler, when the linkage has one. */
-static void start_traces(App *app)
+/* Starts tracing a point of the coupler, when the linkage has one. */
+static void start_trace(App *app)
 {
     if (!app->kinematics || !kinematics_coupler(app->kinematics, &app->coupler))
         return;
-    for (guint t = 0; t < TRACE_COUNT; t++) {
-        app->traces[t] = trace_new(app->linkage, app->coupler.a, app->coupler.b,
-                                   TRACE_STARTS[t], kinematics_crank_angle(app->kinematics));
-        app->colors[t] = t;
-    }
+    app->trace = trace_new(app->linkage, app->coupler.a, app->coupler.b, TRACE_START,
+                           kinematics_crank_angle(app->kinematics));
+    app->color = 0;
     kinematics_watch(app->kinematics, on_pose, app);
 }
 
@@ -1286,9 +1280,10 @@ static char *make_caption(const App *app, const GError *undriven)
     GString *caption = g_string_new(NULL);
     if (app->linkage->units)
         g_string_append_printf(caption, "Coordinates in %s. ", app->linkage->units);
-    if (app->kinematics && has_traces(app))
-        g_string_append(caption, "Drag the orange crank to turn it. The two points on the "
-                                 "coupler draw their paths; drag either along the coupler.");
+    if (app->kinematics && app->trace)
+        g_string_append(caption, "Drag the orange crank to turn it. The point on the coupler "
+                                 "draws its path; drag it along the coupler, or press the "
+                                 "coupler to bring it there.");
     else if (app->kinematics)
         g_string_append(caption, "Drag the orange crank to turn it.");
     else
@@ -1309,16 +1304,16 @@ static GtkWidget *make_toolbar(App *app)
     g_signal_connect(app->run_button, "toggled", G_CALLBACK(on_run_toggled), app);
     gtk_widget_set_valign(app->run_button, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(bar), app->run_button, FALSE, FALSE, 0);
-    if (has_traces(app)) {
-        GtkWidget *clear_button = gtk_button_new_with_mnemonic("_Clear paths");
-        gtk_widget_set_tooltip_text(clear_button, "Forget the curves drawn so far; "
-                                                  "they start again from where the crank is now");
-        g_signal_connect(clear_button, "clicked", G_CALLBACK(on_clear_paths), app);
+    if (app->trace) {
+        GtkWidget *clear_button = gtk_button_new_with_mnemonic("_Clear path");
+        gtk_widget_set_tooltip_text(clear_button, "Forget the curve drawn so far; "
+                                                  "it starts again from where the crank is now");
+        g_signal_connect(clear_button, "clicked", G_CALLBACK(on_clear_path), app);
         gtk_widget_set_valign(clear_button, GTK_ALIGN_START);
         gtk_box_pack_start(GTK_BOX(bar), clear_button, FALSE, FALSE, 0);
-        GtkWidget *color_menus = make_color_menus(app);
-        gtk_widget_set_valign(color_menus, GTK_ALIGN_START);
-        gtk_box_pack_start(GTK_BOX(bar), color_menus, FALSE, FALSE, 0);
+        GtkWidget *color_menu = make_color_menu(app);
+        gtk_widget_set_valign(color_menu, GTK_ALIGN_START);
+        gtk_box_pack_start(GTK_BOX(bar), color_menu, FALSE, FALSE, 0);
     }
     gtk_box_pack_start(GTK_BOX(bar), make_length_fields(app), TRUE, TRUE, 0);
     return bar;
@@ -1352,8 +1347,7 @@ static void close_linkage(App *app)
     g_clear_pointer(&app->caption, g_free);
     g_clear_pointer(&app->problem, g_free);
     g_clear_pointer(&app->motor, motor_free);
-    for (guint t = 0; t < TRACE_COUNT; t++)
-        g_clear_pointer(&app->traces[t], trace_free);
+    g_clear_pointer(&app->trace, trace_free);
     g_clear_pointer(&app->kinematics, kinematics_free);
     g_clear_pointer(&app->linkage, linkage_free);
     app->drag = DRAG_NONE;
@@ -1371,57 +1365,41 @@ static gboolean find_color(const char *name, guint *color)
     return FALSE;
 }
 
-/* Finds the colours of the traced points a file holds, which have to be
-   points this viewer can show: as many as it traces, each in a colour of
-   its own from the palette. */
-static gboolean read_colors(const SavedTraces *saved, guint *colors, GError **error)
+/* Finds the colour of the traced point a file holds, which has to be one
+   from the palette. Of several points in a file, it is the first that the
+   viewer shows. */
+static gboolean read_color(const SavedTraces *saved, guint *color, GError **error)
 {
-    GQuark domain = g_quark_from_static_string("linkage-view");
+    const char *name = g_array_index(saved->points, SavedPoint, 0).color;
 
-    if (saved->points->len != TRACE_COUNT) {
-        g_set_error(error, domain, 0, "the file has %u traced points, and this viewer traces %u",
-                    saved->points->len, (guint)TRACE_COUNT);
+    if (!find_color(name, color)) {
+        GString *known = g_string_new(NULL);
+        for (guint c = 0; c < PALETTE_COUNT; c++) {
+            char *lower = g_ascii_strdown(PALETTE[c].name, -1);
+            append_listed(known, c, PALETTE_COUNT, lower);
+            g_free(lower);
+        }
+        g_set_error(error, g_quark_from_static_string("linkage-view"), 0,
+                    "the traced point has the colour \"%s\", which is not one of %s", name,
+                    known->str);
+        g_string_free(known, TRUE);
         return FALSE;
-    }
-    for (guint t = 0; t < TRACE_COUNT; t++) {
-        const char *name = g_array_index(saved->points, SavedPoint, t).color;
-        if (!find_color(name, &colors[t])) {
-            GString *known = g_string_new(NULL);
-            for (guint c = 0; c < PALETTE_COUNT; c++) {
-                char *lower = g_ascii_strdown(PALETTE[c].name, -1);
-                append_listed(known, c, PALETTE_COUNT, lower);
-                g_free(lower);
-            }
-            g_set_error(error, domain, 0,
-                        "traced point %u has the colour \"%s\", which is not one of %s", t + 1,
-                        name, known->str);
-            g_string_free(known, TRUE);
-            return FALSE;
-        }
-        for (guint other = 0; other < t; other++) {
-            if (colors[other] == colors[t]) {
-                g_set_error(error, domain, 0,
-                            "traced points %u and %u have the same colour, \"%s\"", other + 1,
-                            t + 1, name);
-                return FALSE;
-            }
-        }
     }
     return TRUE;
 }
 
-/* Shows the linkage in a file in place of the one on show, with the points
-   traced on it and their paths if the file has them. Changes nothing when
-   the file will not do. */
+/* Shows the linkage in a file in place of the one on show, with the point
+   traced on it and its path if the file has them. Changes nothing when the
+   file will not do. */
 static gboolean open_linkage(App *app, const char *path, GError **error)
 {
     SavedTraces *saved;
-    guint colors[TRACE_COUNT];
+    guint color = 0;
     Linkage *linkage = document_load(path, &saved, error);
 
     if (!linkage)
         return FALSE;
-    if (saved && !read_colors(saved, colors, error)) {
+    if (saved && !read_color(saved, &color, error)) {
         g_prefix_error(error, "%s: ", path);
         saved_traces_free(saved);
         linkage_free(linkage);
@@ -1433,10 +1411,12 @@ static gboolean open_linkage(App *app, const char *path, GError **error)
     app->linkage = linkage;
     app->kinematics = kinematics_new(linkage, &undriven);
     app->bounds = app->kinematics ? kinematics_reach(app->kinematics) : linkage_bounds(linkage);
-    start_traces(app);
-    if (saved && has_traces(app)) {
-        saved_traces_restore(saved, app->traces, app->kinematics);
-        memcpy(app->colors, colors, sizeof colors);
+    start_trace(app);
+    if (saved && app->trace) {
+        /* Any other points the file holds are left out. */
+        g_array_set_size(saved->points, 1);
+        saved_traces_restore(saved, &app->trace, app->kinematics);
+        app->color = color;
     }
     saved_traces_free(saved);
     app->caption = make_caption(app, undriven);
@@ -1532,14 +1512,11 @@ static void on_open(GtkMenuItem *item, gpointer user_data)
 static gboolean save_linkage(App *app, const char *path, GError **error)
 {
     SavedTraces *saved = NULL;
-    if (has_traces(app)) {
-        char *names[TRACE_COUNT];
-        for (guint t = 0; t < TRACE_COUNT; t++)
-            names[t] = g_ascii_strdown(PALETTE[app->colors[t]].name, -1);
-        saved = saved_traces_new(app->traces, (const char *const *)names, TRACE_COUNT,
+    if (app->trace) {
+        char *name = g_ascii_strdown(PALETTE[app->color].name, -1);
+        saved = saved_traces_new(&app->trace, (const char *const *)&name, 1,
                                  kinematics_crank_angle(app->kinematics));
-        for (guint t = 0; t < TRACE_COUNT; t++)
-            g_free(names[t]);
+        g_free(name);
     }
     gboolean done = document_save(path, app->linkage, saved, error);
     saved_traces_free(saved);
