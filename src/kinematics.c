@@ -152,9 +152,31 @@ static gboolean plan_dyads(Kinematics *k, GError **error)
     return complete;
 }
 
-/* Works out the pose for a crank angle into k->candidate. Fails when the
-   links cannot reach it. */
-static gboolean solve(Kinematics *k, double angle)
+/* How working out a pose went: the links were joined, or a step of it could
+   not be done. The steps are the dyads in their order and then the links,
+   and a pose that got to a later step came closer to being joined. */
+typedef struct {
+    guint step; /* the step that failed, or JOINED */
+    double by;  /* how far out it was: never negative, infinite when it cannot be told */
+} Miss;
+
+#define JOINED G_MAXUINT
+
+static Miss miss_at(guint step, double by)
+{
+    Miss miss = {step, isnan(by) ? INFINITY : by};
+    return miss;
+}
+
+/* Whether one pose came closer to joining the links than another. */
+static gboolean closer(Miss a, Miss b)
+{
+    return a.step > b.step || (a.step == b.step && a.by < b.by);
+}
+
+/* Works out the pose for a crank angle into k->candidate, and says how far
+   the links were from reaching it if they cannot. */
+static Miss try_pose(Kinematics *k, double angle)
 {
     const Linkage *linkage = k->linkage;
     Point *pose = k->candidate;
@@ -172,7 +194,7 @@ static gboolean solve(Kinematics *k, double angle)
         double dx = b.x - a.x, dy = b.y - a.y;
         double distance = hypot(dx, dy);
         if (distance == 0)
-            return FALSE;
+            return miss_at(i, INFINITY);
 
         /* The joint is where the circles around a and b cross: `along` from
            a towards b, then `height` out to the joint's side. */
@@ -183,7 +205,7 @@ static gboolean solve(Kinematics *k, double angle)
         /* Written so that lengths too large to work with, which come out as
            not-a-number, count as out of reach. */
         if (!(height_squared >= -k->tolerance * k->tolerance))
-            return FALSE;
+            return miss_at(i, -height_squared);
         double height = dyad->side * sqrt(fmax(height_squared, 0));
         pose[dyad->joint].x = a.x + (along * dx - height * dy) / distance;
         pose[dyad->joint].y = a.y + (along * dy + height * dx) / distance;
@@ -195,9 +217,16 @@ static gboolean solve(Kinematics *k, double angle)
         const Link *link = &g_array_index(linkage->links, Link, i);
         double length = hypot(pose[link->a].x - pose[link->b].x, pose[link->a].y - pose[link->b].y);
         if (!(fabs(length - k->lengths[i]) <= k->tolerance))
-            return FALSE;
+            return miss_at(k->dyads->len + i, fabs(length - k->lengths[i]));
     }
-    return TRUE;
+    return miss_at(JOINED, 0);
+}
+
+/* Works out the pose for a crank angle into k->candidate. Fails when the
+   links cannot reach it. */
+static gboolean solve(Kinematics *k, double angle)
+{
+    return try_pose(k, angle).step == JOINED;
 }
 
 /* Moves the linkage into the pose in k->candidate, solved for `angle`. */
@@ -475,24 +504,106 @@ gboolean kinematics_can_resize(const Kinematics *k, guint link_index)
     return k->lengths[link_index] > 0 && frame_end_to_move(k, link, &moved);
 }
 
+/* Looks for a crank angle the links allow between two they do not, where
+   the poses come closest to joining them. The range of angles they allow
+   there may be as narrow as a single one, which is all there is when the
+   links can only just be joined, stretched out in line. */
+static gboolean closest_pose(Kinematics *k, double low, double high, double *angle)
+{
+    const double ratio = (sqrt(5) - 1) / 2;
+    double inner_low = high - ratio * (high - low), inner_high = low + ratio * (high - low);
+    Miss at_low = try_pose(k, inner_low), at_high = try_pose(k, inner_high);
+
+    /* Narrowed until the angles left can hardly be told apart. */
+    for (int i = 0; i < 48; i++) {
+        if (at_low.step == JOINED || at_high.step == JOINED) {
+            *angle = at_low.step == JOINED ? inner_low : inner_high;
+            return TRUE;
+        }
+        if (closer(at_low, at_high)) {
+            high = inner_high;
+            inner_high = inner_low;
+            at_high = at_low;
+            inner_low = high - ratio * (high - low);
+            at_low = try_pose(k, inner_low);
+        } else {
+            low = inner_low;
+            inner_low = inner_high;
+            at_low = at_high;
+            inner_high = low + ratio * (high - low);
+            at_high = try_pose(k, inner_high);
+        }
+    }
+    return FALSE;
+}
+
+/* Whether the middle one of three poses a step apart, none of which joins
+   the links, comes closest to it: somewhere between the outer two there may
+   be angles that do. */
+static gboolean dips(Miss before, Miss middle, Miss after)
+{
+    return !closer(before, middle) && !closer(after, middle) &&
+           (closer(middle, before) || closer(middle, after));
+}
+
 /* Finds the crank angle nearest `wanted` that the links allow, within half
    a turn of it, and leaves its pose in k->candidate. */
 static gboolean nearest_pose(Kinematics *k, double wanted, double *angle)
 {
-    if (solve(k, wanted)) {
+    /* The last pose tried each way round, counter-clockwise and clockwise,
+       and the one before it. */
+    Miss last[2], before[2];
+    last[0] = last[1] = try_pose(k, wanted);
+    if (last[0].step == JOINED) {
         *angle = wanted;
         return TRUE;
     }
+
     int half_turn = (int)lround(G_PI / STEP);
     for (int i = 1; i <= half_turn; i++) {
-        for (int direction = 1; direction >= -1; direction -= 2) {
+        Miss now[2];
+        for (int way = 0; way < 2; way++) {
+            double direction = way == 0 ? 1 : -1;
             double near = wanted + direction * i * STEP;
-            if (!solve(k, near))
+            now[way] = try_pose(k, near);
+            if (now[way].step != JOINED)
                 continue;
             /* The nearest of all is between this angle and the one before. */
             *angle = last_reachable(k, near, wanted + direction * (i - 1) * STEP);
             return solve(k, *angle);
         }
+        if (i == 1) {
+            /* The step before is on the other side of `wanted`. */
+            before[0] = now[1];
+            before[1] = now[0];
+        }
+
+        /* The links may be joined over less than a step, which the angles
+           tried step over: between this one and the one two back, if the
+           one between came closest. */
+        for (int way = 0; way < (i == 1 ? 1 : 2); way++) {
+            double direction = way == 0 ? 1 : -1;
+            double from = wanted + direction * (i - 2) * STEP, to = wanted + direction * i * STEP;
+            double found;
+            if (!dips(before[way], last[way], now[way]) ||
+                !closest_pose(k, fmin(from, to), fmax(from, to), &found))
+                continue;
+            *angle = last_reachable(k, found, i == 1 ? wanted : from);
+            return solve(k, *angle);
+        }
+        for (int way = 0; way < 2; way++) {
+            before[way] = last[way];
+            last[way] = now[way];
+        }
+    }
+
+    /* Half a turn away the two ways round meet. */
+    double far = wanted + half_turn * STEP, found;
+    if (dips(before[0], last[0], before[1]) && closest_pose(k, far - STEP, far + STEP, &found)) {
+        *angle = last_reachable(k, found, far);
+        if (*angle > wanted + G_PI)
+            *angle -= 2 * G_PI;
+        return solve(k, *angle);
     }
     return FALSE;
 }

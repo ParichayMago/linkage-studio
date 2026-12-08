@@ -569,6 +569,99 @@ static void test_lengths_are_solved_from_where_the_crank_is(void)
     linkage_free(linkage);
 }
 
+static void test_lengths_find_where_the_links_only_just_join(void)
+{
+    /* The fixture's crank-rocker with a rocker of 2: the coupler and the
+       rocker reach from B to D only stretched out in line, and only with
+       the crank lying along the frame, which no angle a quarter degree at a
+       time from the file's 36.87 degrees comes to. */
+    Linkage *linkage = load(CRANK_ROCKER_FIXTURE);
+    Kinematics *kinematics = drive(linkage);
+    g_assert_true(resize(linkage, kinematics, CD, 2));
+    g_assert_cmpfloat(kinematics_length(kinematics, CD), ==, 2);
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), 0, 1e-4);
+    g_assert_cmpfloat_with_epsilon(joint(linkage, B)->x, 25, 1e-3);
+    g_assert_cmpfloat_with_epsilon(joint(linkage, B)->y, 0, 1e-3);
+    g_assert_cmpfloat_with_epsilon(joint(linkage, C)->x, 78, 1e-3);
+    g_assert_cmpfloat_with_epsilon(joint(linkage, C)->y, 0, 1e-3);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), 53, 1e-4);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, C, D), 2, 1e-4);
+
+    /* It is held there: the reach is that one pose, and the crank does not
+       turn. */
+    Bounds reach = kinematics_reach(kinematics);
+    g_assert_cmpfloat_with_epsilon(reach.min_x, 0, 1e-3);
+    g_assert_cmpfloat_with_epsilon(reach.max_x, 80, 1e-3);
+    g_assert_cmpfloat_with_epsilon(reach.min_y, 0, 1e-3);
+    g_assert_cmpfloat_with_epsilon(reach.max_y, 0, 1e-3);
+    g_assert_cmpfloat(fabs(kinematics_turn_crank(kinematics, 0.2)), <, 1e-4);
+    g_assert_cmpfloat(fabs(kinematics_turn_crank(kinematics, -0.2)), <, 1e-4);
+
+    /* A longer rocker is solved from there, and frees the crank. */
+    double held_at = kinematics_crank_angle(kinematics);
+    g_assert_true(resize(linkage, kinematics, CD, 2.5));
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, held_at);
+    g_assert_cmpfloat_with_epsilon(kinematics_turn_crank(kinematics, 0.05), 0.05, 1e-12);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), 53, 1e-9);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, C, D), 2.5, 1e-9);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+
+    /* The longest rocker there can be, with the crank the other way out. */
+    linkage = load(CRANK_ROCKER_FIXTURE);
+    kinematics = drive(linkage);
+    g_assert_true(resize(linkage, kinematics, CD, 158));
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics), G_PI, 1e-4);
+    g_assert_cmpfloat_with_epsilon(joint(linkage, C)->x, -78, 1e-3);
+    g_assert_cmpfloat_with_epsilon(joint(linkage, C)->y, 0, 1e-3);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+
+    /* A rocker a hair longer than 2 lets the crank move a tenth of a degree
+       either side of the frame: less than the quarter degree between the
+       angles tried, and found all the same, at the end nearest the crank. */
+    linkage = load(CRANK_ROCKER_FIXTURE);
+    kinematics = drive(linkage);
+    g_assert_true(resize(linkage, kinematics, CD, 2.00005));
+    double end = kinematics_crank_angle(kinematics);
+    g_assert_cmpfloat(end, >, 0.05 * G_PI / 180);
+    g_assert_cmpfloat(end, <, 0.125 * G_PI / 180);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), 53, 1e-4);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, C, D), 2.00005, 1e-4);
+    g_assert_cmpfloat(fabs(kinematics_turn_crank(kinematics, 0.2)), <, 1e-6);
+    g_assert_cmpfloat_with_epsilon(kinematics_turn_crank(kinematics, -0.2), -2 * end, 1e-6);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+
+    /* A hair shorter than 2 will not reach at any angle, and changes nothing. */
+    linkage = load(CRANK_ROCKER_FIXTURE);
+    kinematics = drive(linkage);
+    double angle = kinematics_crank_angle(kinematics);
+    g_assert_false(resize(linkage, kinematics, CD, 1.999));
+    g_assert_cmpfloat(kinematics_length(kinematics, CD), ==, 68);
+    g_assert_cmpfloat(kinematics_crank_angle(kinematics), ==, angle);
+    g_assert_cmpfloat(joint(linkage, C)->x, ==, 48);
+    g_assert_cmpfloat(joint(linkage, C)->y, ==, 60);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+
+    /* A brace leaves a linkage one pose, so a new length for the brace can
+       only be met at one crank angle either side of the frame. */
+    const guint brace = 4;
+    linkage = load_text(BRACED);
+    kinematics = drive(linkage);
+    double bc = kinematics_length(kinematics, BC), cd = kinematics_length(kinematics, CD);
+    g_assert_true(resize(linkage, kinematics, brace, 70));
+    g_assert_cmpfloat_with_epsilon(kinematics_crank_angle(kinematics),
+                                   acos((25 * 25 + 80 * 80 - 70 * 70) / (2.0 * 25 * 80)), 1e-5);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, D), 70, 1e-4);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, B, C), bc, 1e-4);
+    g_assert_cmpfloat_with_epsilon(distance(linkage, C, D), cd, 1e-4);
+    g_assert_cmpfloat(side(linkage, B, D, C), >, 0);
+    kinematics_free(kinematics);
+    linkage_free(linkage);
+}
+
 static void test_lengths_move_fixed_joints(void)
 {
     /* The frame of the fixture: D moves along the frame and the crank pivot
@@ -1990,6 +2083,8 @@ int main(int argc, char **argv)
     g_test_add_func("/lengths/reject-what-cannot-be", test_lengths_reject_what_cannot_be);
     g_test_add_func("/lengths/are-solved-from-where-the-crank-is",
                     test_lengths_are_solved_from_where_the_crank_is);
+    g_test_add_func("/lengths/find-where-the-links-only-just-join",
+                    test_lengths_find_where_the_links_only_just_join);
     g_test_add_func("/lengths/move-fixed-joints", test_lengths_move_fixed_joints);
     g_test_add_func("/trace/grows-with-new-ground-only", test_trace_grows_with_new_ground_only);
     g_test_add_func("/trace/follows-moved-point", test_trace_follows_moved_point);

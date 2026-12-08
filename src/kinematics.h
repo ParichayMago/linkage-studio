@@ -52,11 +52,12 @@ gboolean kinematics_can_resize(const Kinematics *kinematics, guint link);
 /* Gives every link the length in `lengths`, which has one for each of
    Linkage.links, and moves the joints to suit: the crank stays at the angle
    it is at if the links can be joined there, and otherwise takes the
-   nearest angle where they can. That is where it is from then on: the next
-   lengths are solved from there, and not from where the crank was before
-   other lengths moved it. Lengths that change must be finite and
-   above zero. Returns FALSE and changes nothing when a length is not
-   allowed, or when the links cannot be joined at any crank angle. The
+   nearest angle where they can, however few those are: links that can only
+   just be joined, stretched out in line, allow one. That is where it is
+   from then on: the next lengths are solved from there, and not from where
+   the crank was before other lengths moved it. Lengths that change must be
+   finite and above zero. Returns FALSE and changes nothing when a length is
+   not allowed, or when the links cannot be joined at any crank angle. The
    reach is measured again; the watcher is not called. */
 gboolean kinematics_set_lengths(Kinematics *kinematics, const double *lengths);
 
