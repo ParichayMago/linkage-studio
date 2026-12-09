@@ -49,7 +49,7 @@ The Fixtures menu lists the two fixtures, Four-bar (Ctrl+1) and Crank-rocker (Ct
 
 The File menu has Open (Ctrl+O), Save (Ctrl+S), Save As (Shift+Ctrl+S) and Quit (Ctrl+Q).
 
-Save writes the linkage as it is drawn: the joints where they are now, so the lengths typed and the crank's angle go with them, and the traced point with where it sits on the coupler, its colour and its curve, and the dropped curves. Open shows a file in place of the linkage on show, and one that was saved comes back as it was, curves included. A file with no traced point in it, such as the fixture, opens with the point at its starting place.
+Save writes the linkage as it is drawn: the joints where they are now, so the lengths typed and the crank's angle go with them, and the traced point with where it sits on the coupler, its colour and its curve, and the dropped curves. Open shows a file in place of the linkage on show, and one that was saved comes back as it was, curves included. In a window of the same size it is drawn at the same scale and place too, pixel for pixel, so the same drag of the point along the coupler puts the point, and its curve, where it put them before. A file with no traced point in it, such as the fixture, opens with the point at its starting place.
 
 - Save writes to the file that was opened or last saved to. A fixture, whether it is the one that `make run` shows when no file is given or one picked from the Fixtures menu, is not written over: the first Save asks for a name, as Save As does. Once saved, the linkage on show is that file's.
 - Nothing asks before a linkage that has not been saved is replaced by Open or by a fixture, or before Quit.
@@ -57,14 +57,16 @@ Save writes the linkage as it is drawn: the joints where they are now, so the le
 - A file that cannot be read, or whose traced point is not in a colour from the menu, is refused with a message, and the linkage on show stays.
 - A file with more than one traced point in it opens with the first of them. The others are left out, and Save writes the file without them.
 
-A saved file is a linkage file like the fixture, with two members more:
+A saved file is a linkage file like the fixture, with three members more:
 
 ```json
+"lengths": [25, 50.99019513592785, 33.54101966249684, 80],
 "counterclockwise": [["B", "D", "C"]],
 "traces": {
   "crank": 70.2,
   "drawn": [25.0, 70.2],
   "visited": [25.0, 70.2],
+  "ends": [[22.6, 10.6, 71.1, 26.3], [22.5, 10.7, 71.1, 26.4]],
   "points": [
     {"along": 0.5, "color": "green", "path": [[40, 25], [39.9, 25.1]]}
   ],
@@ -74,11 +76,14 @@ A saved file is a linkage file like the fixture, with two members more:
 }
 ```
 
+- `lengths` gives the length of each link, in the order of `links`. With the crank against a limit the links lie in line, and the distances between the joints give their lengths less closely than the limit depends on them, so a linkage opened from the joints alone would stop a hair further on, short of which its curves would end. A length is taken when it is the distance between the link's joints to within one part in a million of the longest link. One that is not is passed over for the distance, so joints moved by hand in the file have their way, and a file with no `lengths`, such as the fixture, takes every length from its joints.
 - `counterclockwise` says which way the linkage is put together: going from B to D and on to C turns counter-clockwise. It is only looked at when the pose has C on the line from B to D, as it is with the crank against a limit, where the coordinates cannot say.
 - `crank` is the crank's angle in degrees, `drawn` the crank angles the curves cover and `visited` the ones the crank has been turned to, which is more than `drawn` only after a change of lengths has put some of them out of reach.
+- `ends` is where the two ends of the coupler were at each crank angle the curves cover, from the lowest angle to the highest: the crank end's x and y, then the other end's. The curves come back from these as they were saved, point for point: each is its spot of the coupler at every one of them, and so is the curve of a point moved along the coupler afterwards. They are taken as they are. `ends` changed by hand changes the curves, and a file whose joints or lengths have been changed by hand still opens with the curves it was saved with, until Clear paths or a length typed draws them afresh.
+- A file with `traces` but no `ends`, as files were once saved, has its curves drawn again by turning the linkage through the `drawn` angles: the same curves, with their points at other crank angles.
 - `along` is how far along the coupler the point sits, from 0 at the crank end to 1.
 - `curves` lists the dropped curves, each with how far `along` the coupler its spot is. A file with none dropped leaves it out.
-- `path` is the curve, in the file's coordinates, for other programs to draw. The viewer does not read it: it draws the curves again by turning the linkage through the `drawn` angles, so editing `path` by hand changes nothing.
+- `path` is the curve, in the file's coordinates, for other programs to draw. The viewer does not read it, so editing `path` by hand changes nothing.
 
 `make test` runs the kinematics, link length, length field text, trace, file and motor tests.
 

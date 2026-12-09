@@ -143,6 +143,22 @@ static gboolean read_turns(Linkage *linkage, const JsonValue *turns, GError **er
     return TRUE;
 }
 
+static gboolean read_lengths(Linkage *linkage, const JsonValue *lengths, GError **error)
+{
+    if (!lengths)
+        return TRUE;
+    gboolean ok = lengths->type == JSON_ARRAY && lengths->items->len == linkage->links->len;
+    for (guint i = 0; ok && i < lengths->items->len; i++) {
+        const JsonValue *length = g_ptr_array_index(lengths->items, i);
+        ok = length->type == JSON_NUMBER && isfinite(length->number) && length->number >= 0;
+        if (ok)
+            g_array_append_val(linkage->lengths, length->number);
+    }
+    if (!ok)
+        set_error(error, "\"lengths\" must be an array of one length for each link");
+    return ok;
+}
+
 Linkage *linkage_from_json(const JsonValue *root, GError **error)
 {
     Linkage *linkage = g_new0(Linkage, 1);
@@ -150,6 +166,7 @@ Linkage *linkage_from_json(const JsonValue *root, GError **error)
     g_array_set_clear_func(linkage->joints, clear_joint);
     linkage->links = g_array_new(FALSE, FALSE, sizeof(Link));
     linkage->turns = g_array_new(FALSE, FALSE, sizeof(Turn));
+    linkage->lengths = g_array_new(FALSE, FALSE, sizeof(double));
 
     const JsonValue *units = json_member(root, "units");
     gboolean ok = TRUE;
@@ -163,6 +180,7 @@ Linkage *linkage_from_json(const JsonValue *root, GError **error)
     ok = ok && read_joints(linkage, json_member(root, "joints"), error) &&
          read_fixed(linkage, json_member(root, "fixed"), error) &&
          read_links(linkage, json_member(root, "links"), error) &&
+         read_lengths(linkage, json_member(root, "lengths"), error) &&
          read_driver(linkage, json_member(root, "driver"), error) &&
          read_turns(linkage, json_member(root, "counterclockwise"), error);
 
@@ -218,6 +236,11 @@ JsonValue *linkage_to_json(const Linkage *linkage)
         const Link *link = &g_array_index(linkage->links, Link, i);
         json_append(links, joint_names(linkage, (guint[]){link->a, link->b}, 2));
     }
+    if (linkage->lengths->len) {
+        JsonValue *lengths = json_set(root, "lengths", json_new(JSON_ARRAY));
+        for (guint i = 0; i < linkage->lengths->len; i++)
+            json_append(lengths, json_new_number(g_array_index(linkage->lengths, double, i)));
+    }
     if (linkage->has_driver)
         json_set(root, "driver",
                  joint_names(linkage, (guint[]){linkage->driver.a, linkage->driver.b}, 2));
@@ -240,6 +263,7 @@ void linkage_free(Linkage *linkage)
     g_array_free(linkage->joints, TRUE);
     g_array_free(linkage->links, TRUE);
     g_array_free(linkage->turns, TRUE);
+    g_array_free(linkage->lengths, TRUE);
     g_free(linkage);
 }
 

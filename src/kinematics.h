@@ -17,7 +17,16 @@ typedef struct Kinematics Kinematics;
    taken to be on the side Linkage.turns gives, if it gives one. The side
    every such joint is on is then set down in Linkage.turns, in place of
    what was there, so that a file written from the linkage in any pose it
-   is moved to says which way it is put together. */
+   is moved to says which way it is put together.
+
+   A link has the length Linkage.lengths gives it, if that is the distance
+   between its joints to within one part in a million of the longest link,
+   and that distance otherwise. The lengths are then set down in
+   Linkage.lengths, in place of what was there, and again whenever
+   kinematics_set_lengths changes them, so that a file written from the
+   linkage opens with the very same lengths: against a limit, where the
+   links lie in line, the joints give them less closely than the limit
+   depends on them. */
 Kinematics *kinematics_new(Linkage *linkage, GError **error);
 void kinematics_free(Kinematics *kinematics);
 
@@ -33,7 +42,9 @@ double kinematics_crank_angle(const Kinematics *kinematics);
 double kinematics_turn_crank(Kinematics *kinematics, double delta);
 
 /* Box around the poses the linkage can reach from the one it is in, measured
-   at every quarter degree of crank and at the limits. */
+   at every quarter degree of crank, counted from +x, and at the limits. It
+   is the same wherever in its reach the linkage is, to the last bit, so a
+   pose between two of those can stick out by a hair. */
 Bounds kinematics_reach(const Kinematics *kinematics);
 
 /* The coupler: the first link from the crank end to another moving joint,

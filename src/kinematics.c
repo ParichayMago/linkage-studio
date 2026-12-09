@@ -280,29 +280,6 @@ double kinematics_turn_crank(Kinematics *k, double delta)
     return k->angle - start;
 }
 
-static void include_pose(Kinematics *k)
-{
-    Bounds pose = linkage_bounds(k->linkage);
-    k->reach.min_x = fmin(k->reach.min_x, pose.min_x);
-    k->reach.min_y = fmin(k->reach.min_y, pose.min_y);
-    k->reach.max_x = fmax(k->reach.max_x, pose.max_x);
-    k->reach.max_y = fmax(k->reach.max_y, pose.max_y);
-}
-
-/* Turns the crank one way until it stops or comes full circle, growing the
-   reach around every pose on the way. Returns whether it came full circle. */
-static gboolean sweep(Kinematics *k, double direction)
-{
-    int full_circle = (int)lround(2 * G_PI / STEP);
-    for (int i = 0; i < full_circle; i++) {
-        double turned = kinematics_turn_crank(k, direction * STEP);
-        include_pose(k);
-        if (fabs(turned) < STEP / 2)
-            return FALSE;
-    }
-    return TRUE;
-}
-
 /* Where the linkage is, for putting it back after moving it about. */
 typedef struct {
     Point *joints;
@@ -329,22 +306,72 @@ static void go_home(Kinematics *k, const Home *home)
     k->angle = home->angle;
 }
 
-/* Measures the reach from the present pose, unseen by the watcher. */
+/* Marks round the crank's pivot, a STEP apart and counted from +x: a full
+   turn of them. */
+#define MARKS 1440
+
+/* The crank angle of a mark, within half a turn of +x however many turns
+   the count of it has made, so that the pose there is worked out from the
+   same number every time, and comes out the same to the last bit. */
+static double mark_angle(int mark)
+{
+    mark %= MARKS;
+    if (mark >= MARKS / 2)
+        mark -= MARKS;
+    else if (mark < -MARKS / 2)
+        mark += MARKS;
+    return mark * STEP;
+}
+
+/* Grows the reach around the pose in k->candidate. */
+static void include_candidate(Kinematics *k)
+{
+    for (guint i = 0; i < k->linkage->joints->len; i++) {
+        k->reach.min_x = fmin(k->reach.min_x, k->candidate[i].x);
+        k->reach.min_y = fmin(k->reach.min_y, k->candidate[i].y);
+        k->reach.max_x = fmax(k->reach.max_x, k->candidate[i].x);
+        k->reach.max_y = fmax(k->reach.max_y, k->candidate[i].y);
+    }
+}
+
+/* Measures the reach: the poses at the marks the crank can be turned to
+   from where it is, and at the limits. Nothing is moved. The pose the
+   linkage is in is not one of them, and neither is where the crank started
+   from, so the reach is the same wherever in it the linkage is: a linkage
+   opened from a file has the reach it had when it was saved, and is drawn
+   at the same scale and place. */
 static void measure_reach(Kinematics *k)
 {
-    Home home = leave_home(k);
-    KinematicsPoseFunc watcher = k->watcher;
+    double crank = remainder(k->angle, 2 * G_PI);
+    int below = (int)floor(crank / STEP); /* the mark at the crank or just under it */
+    const Bounds nothing = {INFINITY, INFINITY, -INFINITY, -INFINITY};
 
-    k->watcher = NULL;
-    k->reach = linkage_bounds(k->linkage);
+    k->reach = nothing;
     for (int direction = 1; direction >= -1; direction -= 2) {
-        gboolean full_circle = sweep(k, direction);
-        go_home(k, &home);
-        if (full_circle)
-            break;
+        int first = direction > 0 ? below + 1 : below, count = 0;
+        while (count < MARKS && solve(k, mark_angle(first + direction * count))) {
+            include_candidate(k);
+            count++;
+        }
+        if (count == MARKS)
+            break; /* all the way round */
+
+        /* The limit is between the last mark the links allow and the next:
+           the last one this way, or the one on the other side of the crank,
+           or failing both the crank itself. */
+        int last = first + direction * (count - 1);
+        double allowed = crank, blocked = first * STEP;
+        if (count > 0 || solve(k, mark_angle(last))) {
+            allowed = mark_angle(last);
+            blocked = allowed + direction * STEP;
+        }
+        if (solve(k, last_reachable(k, allowed, blocked)))
+            include_candidate(k);
     }
-    k->watcher = watcher;
-    g_free(home.joints);
+    /* Links that can only just be joined may allow nothing but the pose
+       they are in. */
+    if (k->reach.min_x > k->reach.max_x)
+        k->reach = linkage_bounds(k->linkage);
 }
 
 static void set_tolerance(Kinematics *k)
@@ -353,6 +380,33 @@ static void set_tolerance(Kinematics *k)
     for (guint i = 0; i < k->linkage->links->len; i++)
         longest = fmax(longest, k->lengths[i]);
     k->tolerance = 1e-6 * longest;
+}
+
+/* Takes the lengths the file gives in place of the distances between the
+   joints, which are the lengths only as nearly as a pose is held to them. A
+   length that is further than that from the distance is left aside: the
+   joints say, as they do in a file that gives no lengths. */
+static void take_lengths_on_file(Kinematics *k)
+{
+    const GArray *given = k->linkage->lengths;
+    if (given->len != k->linkage->links->len)
+        return;
+    for (guint i = 0; i < given->len; i++) {
+        double length = g_array_index(given, double, i);
+        if (fabs(length - k->lengths[i]) <= k->tolerance)
+            k->lengths[i] = length;
+    }
+    if (k->has_crank_link)
+        k->radius = k->lengths[k->crank_link];
+    set_tolerance(k);
+}
+
+/* Sets down the length of each link, for a file to hold. */
+static void note_lengths(Kinematics *k)
+{
+    GArray *lengths = k->linkage->lengths;
+    g_array_set_size(lengths, 0);
+    g_array_append_vals(lengths, k->lengths, k->linkage->links->len);
 }
 
 Kinematics *kinematics_new(Linkage *linkage, GError **error)
@@ -399,12 +453,14 @@ Kinematics *kinematics_new(Linkage *linkage, GError **error)
         }
     }
     set_tolerance(k);
+    take_lengths_on_file(k);
 
     if (!plan_dyads(k, error)) {
         kinematics_free(k);
         return NULL;
     }
     note_sides(k);
+    note_lengths(k);
     measure_reach(k);
     return k;
 }
@@ -651,6 +707,7 @@ gboolean kinematics_set_lengths(Kinematics *k, const double *lengths)
     gboolean fits = nearest_pose(k, k->angle, &angle);
     if (fits) {
         place(k, angle);
+        note_lengths(k);
         measure_reach(k);
     } else {
         go_home(k, &home);

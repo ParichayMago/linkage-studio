@@ -27,6 +27,11 @@ typedef struct {
     /* Turn: which side of two joints a third is on, for a pose that has it
        on the line between them, where the coordinates cannot say. */
     GArray *turns;
+    /* double: the length of each of `links`, for a pose that does not give
+       them closely enough. Against a limit the links lie stretched out in
+       line, as near as they are held to their lengths, and the distances
+       between the joints are a little off. Empty when the file gives none. */
+    GArray *lengths;
     gboolean has_driver;
     Link driver; /* the link an input turns; valid when has_driver */
 } Linkage;

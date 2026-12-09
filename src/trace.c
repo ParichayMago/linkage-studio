@@ -2,15 +2,6 @@
 
 #include <math.h>
 
-/* Radians of crank. Coming back to an end of the path can land a rounding
-   error past it, which is not new ground. */
-#define NEW_GROUND 1e-9
-
-/* Where the link's two joints were at one crank angle. */
-typedef struct {
-    Point a, b;
-} LinkPose;
-
 struct Trace {
     const Linkage *linkage;
     guint a, b;
@@ -79,12 +70,12 @@ gboolean trace_restart(Trace *trace, double crank_angle, double *low, double *hi
 {
     start_path(trace, crank_angle);
 
-    if (trace->visited_high - trace->visited_low >= 2 * G_PI) {
+    if (trace->visited_high - trace->visited_low >= TRACE_FULL_TURN) {
         /* Every angle has been visited: this one, and half a turn each way. */
         trace->visited_low = crank_angle - G_PI;
         trace->visited_high = crank_angle + G_PI;
-    } else if (crank_angle < trace->visited_low - NEW_GROUND ||
-               crank_angle > trace->visited_high + NEW_GROUND) {
+    } else if (crank_angle < trace->visited_low - TRACE_NEW_GROUND ||
+               crank_angle > trace->visited_high + TRACE_NEW_GROUND) {
         return FALSE;
     }
     *low = trace->visited_low;
@@ -96,6 +87,22 @@ TraceAngles trace_angles(const Trace *trace)
 {
     TraceAngles angles = {trace->low, trace->high, trace->visited_low, trace->visited_high};
     return angles;
+}
+
+const LinkPose *trace_poses(const Trace *trace, guint *count)
+{
+    *count = trace->poses->len;
+    return (const LinkPose *)trace->poses->data;
+}
+
+void trace_set_poses(Trace *trace, const LinkPose *poses, guint count, double low, double high)
+{
+    g_array_set_size(trace->poses, 0);
+    g_array_append_vals(trace->poses, poses, count);
+    g_array_set_size(trace->path, count);
+    trace->low = low;
+    trace->high = high;
+    trace_move(trace, trace->along);
 }
 
 void trace_set_visited(Trace *trace, double low, double high)
@@ -154,16 +161,16 @@ Point trace_point(const Trace *trace)
 void trace_record(Trace *trace, double crank_angle)
 {
     /* After a full turn the curve has closed on itself. */
-    if (trace->high - trace->low >= 2 * G_PI)
+    if (trace->high - trace->low >= TRACE_FULL_TURN)
         return;
 
     LinkPose pose = current_pose(trace);
     Point point = point_on(trace, pose);
-    if (crank_angle > trace->high + NEW_GROUND) {
+    if (crank_angle > trace->high + TRACE_NEW_GROUND) {
         g_array_append_val(trace->poses, pose);
         g_array_append_val(trace->path, point);
         trace->high = crank_angle;
-    } else if (crank_angle < trace->low - NEW_GROUND) {
+    } else if (crank_angle < trace->low - TRACE_NEW_GROUND) {
         g_array_prepend_val(trace->poses, pose);
         g_array_prepend_val(trace->path, point);
         trace->low = crank_angle;
@@ -171,8 +178,8 @@ void trace_record(Trace *trace, double crank_angle)
 
     /* Beyond what was visited before, everything on the path has been
        visited now. */
-    if (crank_angle > trace->visited_high + NEW_GROUND ||
-        crank_angle < trace->visited_low - NEW_GROUND) {
+    if (crank_angle > trace->visited_high + TRACE_NEW_GROUND ||
+        crank_angle < trace->visited_low - TRACE_NEW_GROUND) {
         trace->visited_low = fmin(trace->visited_low, trace->low);
         trace->visited_high = fmax(trace->visited_high, trace->high);
     }

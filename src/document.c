@@ -40,17 +40,24 @@ SavedTraces *saved_traces_new(Trace *const *traces, const char *const *colors, g
     TraceAngles angles = trace_angles(traces[0]);
 
     saved->crank = crank_angle;
-    saved->drawn_low = angles.low;
-    saved->drawn_high = angles.high;
-    if (angles.high - angles.low >= 2 * G_PI) {
+    /* The crank may be a rounding error past an end of the path, as when it
+       is back against a limit: the path covers where it is all the same. */
+    saved->drawn_low = fmin(angles.low, crank_angle);
+    saved->drawn_high = fmax(angles.high, crank_angle);
+    if (angles.high - angles.low >= TRACE_FULL_TURN) {
         /* A path that has closed covers every angle, and the crank may be
            turns away from the ones it was drawn at: half a turn each way
-           from where the crank is will draw it again. */
+           from where the crank is says as much. */
         saved->drawn_low = crank_angle - G_PI;
         saved->drawn_high = crank_angle + G_PI;
     }
     saved->visited_low = angles.visited_low;
     saved->visited_high = angles.visited_high;
+
+    guint length;
+    const LinkPose *poses = trace_poses(traces[0], &length);
+    saved->poses = g_array_sized_new(FALSE, FALSE, sizeof(LinkPose), length);
+    g_array_append_vals(saved->poses, poses, length);
     for (guint i = 0; i < count; i++) {
         SavedPoint point = save_point(traces[i], colors[i]);
         g_array_append_val(saved->points, point);
@@ -70,6 +77,8 @@ void saved_traces_free(SavedTraces *saved)
         return;
     g_array_free(saved->points, TRUE);
     g_array_free(saved->curves, TRUE);
+    if (saved->poses)
+        g_array_free(saved->poses, TRUE);
     g_free(saved);
 }
 
@@ -78,9 +87,16 @@ void saved_traces_restore(const SavedTraces *saved, Trace *const *traces, Kinema
     /* From the file's count of the crank's angle to the kinematics' own. */
     double shift = kinematics_crank_angle(kinematics) - saved->crank;
 
-    for (guint i = 0; i < saved->points->len; i++)
+    double low = saved->drawn_low + shift, high = saved->drawn_high + shift;
+
+    for (guint i = 0; i < saved->points->len; i++) {
         trace_move(traces[i], g_array_index(saved->points, SavedPoint, i).along);
-    kinematics_revisit(kinematics, saved->drawn_low + shift, saved->drawn_high + shift);
+        if (saved->poses)
+            trace_set_poses(traces[i], (const LinkPose *)saved->poses->data, saved->poses->len,
+                            low, high);
+    }
+    if (!saved->poses)
+        kinematics_revisit(kinematics, low, high);
     for (guint i = 0; i < saved->points->len; i++)
         trace_set_visited(traces[i], saved->visited_low + shift, saved->visited_high + shift);
 }
@@ -117,10 +133,51 @@ static gboolean read_angles(const JsonValue *pair, double *low, double *high)
     return TRUE;
 }
 
+/* Whether the crank is among the angles the paths cover, which are
+   stretched to it when it is a rounding error past an end of them: a trace
+   leaves its path as it is there, and files have been written that way. */
+static gboolean take_in_crank(double *low, double *high, double crank)
+{
+    if (crank < *low - TRACE_NEW_GROUND || crank > *high + TRACE_NEW_GROUND)
+        return FALSE;
+    *low = fmin(*low, crank);
+    *high = fmax(*high, crank);
+    return TRUE;
+}
+
 /* Reads how far along the link a traced point or a curve is. */
 static gboolean read_along(const JsonValue *item, double *along)
 {
     return read_number(json_member(item, "along"), along) && *along >= 0 && *along <= 1;
+}
+
+/* Reads how the link lay at each crank angle the paths cover, which a file
+   need not say. */
+static gboolean read_poses(const JsonValue *ends, GArray **poses, GError **error)
+{
+    if (!ends)
+        return TRUE;
+    gboolean ok = ends->type == JSON_ARRAY && ends->items->len > 0;
+    GArray *read = g_array_new(FALSE, FALSE, sizeof(LinkPose));
+    for (guint i = 0; ok && i < ends->items->len; i++) {
+        const JsonValue *item = g_ptr_array_index(ends->items, i);
+        LinkPose pose;
+        ok = item->type == JSON_ARRAY && item->items->len == 4 &&
+             read_number(g_ptr_array_index(item->items, 0), &pose.a.x) &&
+             read_number(g_ptr_array_index(item->items, 1), &pose.a.y) &&
+             read_number(g_ptr_array_index(item->items, 2), &pose.b.x) &&
+             read_number(g_ptr_array_index(item->items, 3), &pose.b.y);
+        if (ok)
+            g_array_append_val(read, pose);
+    }
+    if (!ok) {
+        set_error(error, "\"ends\" in \"traces\" must be a non-empty array of [x, y, x, y], "
+                         "where the two ends of the link were at each crank angle");
+        g_array_free(read, TRUE);
+        return FALSE;
+    }
+    *poses = read;
+    return TRUE;
 }
 
 /* Reads the curves dropped on the link, which a file need not have. */
@@ -153,8 +210,7 @@ static SavedTraces *read_traces(const JsonValue *traces, GError **error)
     } else if (!read_number(json_member(traces, "crank"), &saved->crank)) {
         set_error(error, "\"traces\" must give \"crank\", the crank's angle in degrees");
     } else if (!read_angles(json_member(traces, "drawn"), &saved->drawn_low, &saved->drawn_high) ||
-               saved->drawn_low > saved->crank * DEGREE ||
-               saved->drawn_high < saved->crank * DEGREE) {
+               !take_in_crank(&saved->drawn_low, &saved->drawn_high, saved->crank * DEGREE)) {
         set_error(error, "\"traces\" must give \"drawn\", the crank angles [from, to] in degrees "
                          "that the paths cover, with \"crank\" among them");
     } else if (!read_angles(json_member(traces, "visited"), &saved->visited_low,
@@ -181,6 +237,7 @@ static SavedTraces *read_traces(const JsonValue *traces, GError **error)
             g_array_append_val(saved->points, point);
         }
         if (saved->points->len == points->items->len &&
+            read_poses(json_member(traces, "ends"), &saved->poses, error) &&
             read_curves(json_member(traces, "curves"), saved->curves, error)) {
             saved->crank *= DEGREE;
             return saved;
@@ -241,6 +298,18 @@ static JsonValue *traces_to_json(const SavedTraces *saved)
              angles_to_json(saved->drawn_low - turns, saved->drawn_high - turns));
     json_set(traces, "visited",
              angles_to_json(saved->visited_low - turns, saved->visited_high - turns));
+
+    if (saved->poses) {
+        JsonValue *ends = json_set(traces, "ends", json_new(JSON_ARRAY));
+        for (guint i = 0; i < saved->poses->len; i++) {
+            const LinkPose *pose = &g_array_index(saved->poses, LinkPose, i);
+            JsonValue *item = json_append(ends, json_new(JSON_ARRAY));
+            json_append(item, json_new_number(pose->a.x));
+            json_append(item, json_new_number(pose->a.y));
+            json_append(item, json_new_number(pose->b.x));
+            json_append(item, json_new_number(pose->b.y));
+        }
+    }
 
     JsonValue *points = json_set(traces, "points", json_new(JSON_ARRAY));
     for (guint i = 0; i < saved->points->len; i++) {

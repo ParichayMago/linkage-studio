@@ -8,10 +8,12 @@
  * and the points traced on it with the paths they have drawn, and the
  * curves dropped on it.
  *
- * The paths are in the file for other programs to draw. They are not read
- * back. What is read is the crank angles they cover, and the paths are drawn
- * again from those by moving the linkage, which also brings back how the
- * link lay at each angle, so that a point can still be moved along it.
+ * The file holds how the link lay at each crank angle the paths cover, and
+ * the paths are read back from that as they were, to the last bit: each is
+ * its point of the link, so that a point can still be moved along it. The
+ * paths themselves are in the file for other programs to draw, and are not
+ * read back. A file that does not say how the link lay has its paths drawn
+ * again, by moving the linkage through the crank angles they cover.
  */
 
 /* A traced point as a file keeps it. */
@@ -27,8 +29,11 @@ typedef struct {
 typedef struct {
     GArray *points;                   /* SavedPoint */
     GArray *curves;                   /* SavedPoint: the curves dropped on the link */
+    /* LinkPose: how the link lay at each crank angle the paths cover, in
+       crank-angle order. NULL when a file does not say. */
+    GArray *poses;
     double crank;                     /* where the crank is in the file's pose */
-    double drawn_low, drawn_high;     /* the angles the paths cover */
+    double drawn_low, drawn_high;     /* the angles the paths cover, `crank` among them */
     double visited_low, visited_high; /* the angles the crank has visited */
 } SavedTraces;
 
@@ -43,9 +48,11 @@ void saved_traces_free(SavedTraces *saved);
 void saved_traces_add_curve(SavedTraces *saved, const Trace *curve);
 
 /* Makes traces like the saved ones. There must be as many as were saved,
-   just made at the pose the linkage is in, and the watcher of `kinematics`
-   must record every pose in each of them. The curves are not made: each is
-   then a trace_copy of one of these. */
+   just made at the pose the linkage is in. Their paths are the saved ones
+   when it is known how the link lay; when it is not, they are drawn again
+   by moving the linkage, and the watcher of `kinematics` must record every
+   pose in each of the traces. The curves are not made: each is then a
+   trace_copy of one of these. */
 void saved_traces_restore(const SavedTraces *saved, Trace *const *traces, Kinematics *kinematics);
 
 /* Reads a linkage file, and sets `traces` to what it has of them: NULL when

@@ -10,6 +10,16 @@
  */
 typedef struct Trace Trace;
 
+/* Radians of crank. Coming back to an end of the path can land a rounding
+   error past it, which is not new ground: the path stays as it is, and the
+   crank may be this far beyond the angles it covers. */
+#define TRACE_NEW_GROUND 1e-9
+
+/* Crank angles that cover a full turn, or are so little short of one that
+   there is no new ground left between their ends: a path over them has
+   closed on itself. */
+#define TRACE_FULL_TURN (2 * G_PI - TRACE_NEW_GROUND)
+
 /* Follows the point `along` of the way from joint `a` to joint `b` (0.5 is
    the middle of the link), starting from the current pose. `linkage` must
    outlive the result. */
@@ -51,6 +61,22 @@ void trace_clear(Trace *trace, double crank_angle);
    them, returns FALSE, and the path grows from where the crank is. */
 gboolean trace_restart(Trace *trace, double crank_angle, double *low, double *high);
 
+/* Where the link's two joints were at one crank angle. */
+typedef struct {
+    Point a, b;
+} LinkPose;
+
+/* How the link lay at each crank angle on the path, in crank-angle order,
+   for setting down in a file; valid until the path next changes. Every
+   point of the link has its path in these: the traced point's is the
+   point `along` each of them. */
+const LinkPose *trace_poses(const Trace *trace, guint *count);
+
+/* Takes these, `count` of them and at least one, to be how the link lay
+   over the crank angles from `low` to `high`, in place of the path there
+   was, as when a trace is brought back from a file. */
+void trace_set_poses(Trace *trace, const LinkPose *poses, guint count, double low, double high);
+
 /* The crank angles a trace keeps, for setting it down in a file. */
 typedef struct {
     double low, high;                 /* the ones its path covers */
@@ -60,8 +86,9 @@ typedef struct {
 TraceAngles trace_angles(const Trace *trace);
 
 /* Takes these to be the crank angles visited, as when a trace is brought
-   back from a file: its path is drawn first, by moving the linkage and
-   calling trace_record, and then it is told what else had been visited. */
+   back from a file: its path comes first, from trace_set_poses or drawn by
+   moving the linkage and calling trace_record, and then it is told what
+   else had been visited. */
 void trace_set_visited(Trace *trace, double low, double high);
 
 /* Where the traced point is now. */
